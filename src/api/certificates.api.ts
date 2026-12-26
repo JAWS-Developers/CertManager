@@ -33,9 +33,10 @@ export async function installCertificate(serviceId: string): Promise<CertActionR
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
 const RESTART_POLL_MS = 2000;
-const RESTART_MAX_POLLS = 45;
-/** Polls to allow a reachable server to finish the script before giving up on it. */
-const RESTART_GRACE_POLLS = 5;
+/** The commands may take minutes: slow LDAP logins, containers to restart… */
+const RESTART_MAX_POLLS = 300;
+/** Consecutive polls without an answer before the server counts as down. */
+const RESTART_MAX_UNREACHABLE = 45;
 
 /**
  * Run the service's post-install commands.
@@ -56,21 +57,26 @@ export async function restartService(serviceId: string): Promise<RestartOutcome>
   if (data?.success) return data.restart;
   if (data) throw new Error(data.error ?? 'Post-install commands failed');
 
-  let reachablePolls = 0;
+  let unreachable = 0;
   for (let i = 0; i < RESTART_MAX_POLLS; i++) {
     await sleep(RESTART_POLL_MS);
     const status = await apiFetch(
       `/cert.php?action=restart_status&service_id=${encodeURIComponent(serviceId)}`,
     ).then((r) => r.json()).catch(() => null);
-    if (!status?.success) continue;
 
+    if (!status?.success) {
+      if (++unreachable >= RESTART_MAX_UNREACHABLE) {
+        throw new Error('The server is unreachable since the post-install commands started');
+      }
+      continue;
+    }
+    unreachable = 0;
     if (status.restart?.id !== restartId) {
       throw new Error('The request to run the post-install commands did not reach the server');
     }
-    if (status.restart.state === 'finished') return status.restart;
-    if (++reachablePolls >= RESTART_GRACE_POLLS) return { state: 'interrupted' };
+    if (status.restart.state !== 'running') return status.restart;
   }
-  throw new Error('No result from the server: it is unreachable since the post-install commands started');
+  throw new Error('The post-install commands are still running: check them on the server');
 }
 
 export async function renewCertificate(serviceId: string): Promise<CertActionResult> {

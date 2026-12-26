@@ -25,3 +25,7 @@ dist-ssr
 
 # Local secrets (OIDC client secret)
 backend/config.local.php
+
+# Certificates and SSH host keys kept by the app
+backend/data/certs/
+backend/data/known_hosts

@@ -74,7 +74,7 @@ export const ServiceDetailScreen: FC = () => {
   // Kept apart from the install result: the certificate is already in place, so
   // a problem here must not read as a failed installation.
   const runPostInstall = async (serviceId: string) => {
-    addLog('Running post-install commands… (the server may be unreachable for a moment)');
+    addLog('Running post-install commands… (this can take a while, e.g. with slow SSH logins)');
     try {
       const outcome = await restartService(serviceId);
       if (outcome.state === 'interrupted') {
@@ -493,7 +493,7 @@ export const ServiceDetailScreen: FC = () => {
 
             <div className="info-row">
               <span className="info-label">Certificate Path</span>
-              <code className="info-code">{service.cert_path || '—'}</code>
+              <code className="info-code">{service.cert_path || 'Kept by CertManager'}</code>
             </div>
 
             <div className="info-row">

@@ -3,6 +3,8 @@
 define('DATA_DIR', __DIR__ . '/data/');
 define('SERVICES_FILE', DATA_DIR . 'services.json');
 define('SETTINGS_FILE', DATA_DIR . 'settings.json');
+define('CERTS_DIR', DATA_DIR . 'certs/');
+define('KNOWN_HOSTS_FILE', DATA_DIR . 'known_hosts');
 define('ZEROSSL_API_BASE', 'https://api.zerossl.com');
 
 // CORS headers for development

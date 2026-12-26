@@ -222,7 +222,7 @@ class OidcAuth
         $ch = curl_init($url);
         curl_setopt_array($ch, [
             CURLOPT_RETURNTRANSFER => true,
-            CURLOPT_TIMEOUT        => 15,
+            CURLOPT_TIMEOUT        => 60, // the provider may depend on a slow LDAP server
             CURLOPT_HTTPHEADER     => ['Accept: application/json'],
         ]);
         if ($form !== null) {

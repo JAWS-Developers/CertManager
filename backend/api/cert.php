@@ -4,6 +4,7 @@ require_once __DIR__ . '/../config.php';
 require_once __DIR__ . '/../lib/Services.php';
 require_once __DIR__ . '/../lib/ZeroSSL.php';
 require_once __DIR__ . '/../lib/CertManager.php';
+require_once __DIR__ . '/../lib/CommandRunner.php';
 require_once __DIR__ . '/../lib/ImapMailbox.php';
 require_once __DIR__ . '/../lib/VerificationEmails.php';
 
@@ -60,7 +61,7 @@ function handleGet(): void
             return;
         }
         if ($action === 'restart_status') {
-            echo json_encode(['success' => true, 'restart' => $service['last_restart'] ?? null]);
+            echo json_encode(['success' => true, 'restart' => currentRestart($service)]);
             return;
         }
         if (isSelfSigned($service)) {
@@ -236,6 +237,23 @@ function actionRequest(array $service, CertManager $certManager): void
     }
 }
 
+/**
+ * Where the certificate of a service is written: the configured path(s) or, when
+ * there is none, two files in the application's own data directory.
+ *
+ * @return array{0: string, 1: string} Certificate and key path; the same path twice
+ *                                     when both go into a single file.
+ */
+function installPaths(array $service): array
+{
+    $certPath = $service['cert_path'] ?? '';
+    if ($certPath === '') {
+        $dir = CERTS_DIR . $service['id'];
+        return ["{$dir}/cert.pem", "{$dir}/key.pem"];
+    }
+    return [$certPath, !empty($service['split_files']) ? ($service['key_path'] ?? '') : $certPath];
+}
+
 function isSelfSigned(array $service): bool
 {
     return ($service['cert_type'] ?? 'zerossl') === 'selfsigned';
@@ -372,25 +390,17 @@ function actionInstall(array $service, CertManager $certManager): void
             $newStatus   = 'issued';
         }
 
-        $certPath  = $service['cert_path'] ?? '';
-
-        if (empty($certPath)) {
+        // 3. Write files to disk
+        [$certPath, $keyPath] = installPaths($service);
+        if ($keyPath === '') {
             http_response_code(400);
-            echo json_encode(['success' => false, 'error' => 'Certificate path is not configured']);
+            echo json_encode(['success' => false, 'error' => 'key_path must be configured when split files mode is enabled']);
             return;
         }
-
-        // 3. Write files to disk
-        if (!empty($service['split_files'])) {
-            $keyPath = $service['key_path'] ?? '';
-            if (empty($keyPath)) {
-                http_response_code(400);
-                echo json_encode(['success' => false, 'error' => 'key_path must be configured when split files mode is enabled']);
-                return;
-            }
-            $certManager->installCertificateSplit($certPem, $caBundlePem, $privateKey, $certPath, $keyPath);
-        } else {
+        if ($keyPath === $certPath) {
             $certManager->installCertificate($certPem, $caBundlePem, $privateKey, $certPath);
+        } else {
+            $certManager->installCertificateSplit($certPem, $caBundlePem, $privateKey, $certPath, $keyPath);
         }
 
         // 4. Clean up HTTP validation file if present
@@ -436,21 +446,22 @@ function actionRestart(array $service, CertManager $certManager, string $restart
     ignore_user_abort(true);
 
     $serviceStore->update($service['id'], [
-        'last_restart' => ['id' => $restartId, 'state' => 'running'],
+        'last_restart' => ['id' => $restartId, 'state' => 'running', 'worker' => processTag(getmypid())],
     ]);
 
-    $result = $certManager->executeCommand(
-        $service['restart_command']      ?? '',
-        $service['restart_ssh_host']     ?? '',
-        $service['restart_ssh_user']     ?? '',
-        $service['restart_ssh_password'] ?? '',
-        [
-            'CERT_FILE'   => $service['cert_path'] ?? '',
-            // In single-file mode the key is inside the certificate file
-            'KEY_FILE'    => !empty($service['split_files']) ? $service['key_path'] : ($service['cert_path'] ?? ''),
-            'CERT_DOMAIN' => $service['domains'][0] ?? '',
-        ]
-    );
+    try {
+        $material = $certManager->readInstalled(...installPaths($service));
+        $material['domain'] = $service['domains'][0] ?? '';
+
+        $result = (new CommandRunner(KNOWN_HOSTS_FILE))->run($service['restart_command'] ?? '', $material, [
+            'host'     => trim($service['restart_ssh_host'] ?? ''),
+            'user'     => trim($service['restart_ssh_user'] ?? ''),
+            'password' => $service['restart_ssh_password'] ?? '',
+            'sudo'     => !empty($service['restart_ssh_sudo']),
+        ]);
+    } catch (Throwable $e) {
+        $result = ['output' => $e->getMessage(), 'exit_code' => 1];
+    }
 
     $restart = [
         'id'        => $restartId,
@@ -461,6 +472,30 @@ function actionRestart(array $service, CertManager $certManager, string $restart
     $serviceStore->update($service['id'], ['last_restart' => $restart]);
 
     echo json_encode(['success' => true, 'restart' => $restart], JSON_INVALID_UTF8_SUBSTITUTE);
+}
+
+/** Identifies a process even if its PID is reused later; null where /proc is missing. */
+function processTag(int $pid): ?string
+{
+    $stat = @file_get_contents("/proc/{$pid}/stat");
+    if (!$stat) {
+        return null;
+    }
+    // The fields after the parenthesised name start at number 3; 22 is the start time
+    $fields = explode(' ', substr($stat, strrpos($stat, ')') + 2));
+    return "{$pid}:{$fields[19]}";
+}
+
+/** The last run, marked as interrupted if the process that was handling it is gone. */
+function currentRestart(array $service): ?array
+{
+    $restart = $service['last_restart'] ?? null;
+    $worker  = $restart['worker'] ?? null;
+    if (($restart['state'] ?? '') === 'running' && $worker !== null
+        && processTag((int) $worker) !== $worker) {
+        $restart['state'] = 'interrupted';
+    }
+    return $restart;
 }
 
 function actionRenew(array $service, CertManager $certManager): void

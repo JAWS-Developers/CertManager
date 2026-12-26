@@ -103,44 +103,32 @@ With none of these set, login is disabled and anyone who can reach the app can u
 
 ## Post-install Commands
 
-The field takes a single command or a multi-line `sh` script, which stops at the first failing command. These variables are available:
+Pick a template (nginx, nginx in Docker, Apache, HAProxy, mailcow, Postfix + Dovecot) and adjust its paths, or choose **Custom** and write a command or a multi-line `sh` script. Execution stops at the first failing command. These variables are available on the machine where the script runs:
 
 | Variable | Value |
 |----------|-------|
-| `CERT_FILE` | Certificate path of the service |
-| `KEY_FILE` | Private key path (same as `CERT_FILE` unless split files are enabled) |
+| `CERT_FILE` | Certificate and CA chain |
+| `KEY_FILE` | Private key |
+| `COMBINED_FILE` | Certificate, chain and key in one file |
 | `CERT_DOMAIN` | First domain of the service |
 
-### Example: mailcow on the same server
+The files are temporary copies, removed when the script ends: copy them to their destination. If the certificate path of the service is empty, CertManager keeps its own copy in `backend/data/certs/<service id>/`.
 
-PHP usually runs as `www-data`, which can neither write to the mailcow directory nor use Docker, and has no password for `sudo`. Let it run one fixed script as root instead.
+### Another server (SSH)
 
-1. Create a directory for the certificates:
+Set the SSH host and the credentials: certificate and script are sent in a single SSH session, so slow logins such as LDAP are waited for only once. Tick *Run as root with sudo* if the user cannot write to the destination or use Docker. Requirements:
 
-   ```bash
-   sudo install -d -o www-data -g www-data -m 700 /var/lib/certmanager/mailcow
-   ```
+- `openssh-client` on the CertManager server (in its container, if it runs in Docker), or the `php-ssh2` extension.
+- The host key is remembered in `backend/data/known_hosts` on first connection. If that server is reinstalled, delete its line there.
+- The password is stored unencrypted in `backend/data/services.json`: use a dedicated account.
 
-2. Create `/usr/local/sbin/mailcow-cert`, owned by root and writable only by root (`chmod 755`):
+### This server
 
-   ```sh
-   #!/bin/sh
-   set -e
-   src=/var/lib/certmanager/mailcow
-   dst=/opt/mailcow-dockerized/data/assets/ssl
-   cp "$src/cert.pem" "$dst/cert.pem"
-   cp "$src/key.pem" "$dst/key.pem"
-   docker restart $(docker ps -qaf name=postfix-mailcow) $(docker ps -qaf name=dovecot-mailcow) $(docker ps -qaf name=nginx-mailcow)
-   ```
+PHP usually runs as `www-data`, which has no password for `sudo`. Either set the SSH host to `localhost` with an account that may use sudo, or put the commands in a script owned by root, allow only that script in sudoers (`www-data ALL=(root) NOPASSWD: /usr/local/sbin/my-script`) and use `sudo /usr/local/sbin/my-script` as custom command. In that case the variables above are not passed on: use fixed paths.
 
-3. Allow only that script, with `sudo visudo -f /etc/sudoers.d/certmanager`:
+### mailcow
 
-   ```
-   www-data ALL=(root) NOPASSWD: /usr/local/sbin/mailcow-cert
-   ```
-
-4. In the service, enable separate files, use `/var/lib/certmanager/mailcow/cert.pem` and `/var/lib/certmanager/mailcow/key.pem` as paths, set `sudo /usr/local/sbin/mailcow-cert` as post-install command, and leave the SSH and sudo fields empty.
-5. Set `SKIP_LETS_ENCRYPT=y` in `mailcow.conf` and run `docker compose up -d` in the mailcow directory, or mailcow may replace the certificate.
+Use the *mailcow* template. Set `SKIP_LETS_ENCRYPT=y` in `mailcow.conf` and run `docker compose up -d` in the mailcow directory, or mailcow may replace the certificate.
 
 ## Certificate Workflow
 

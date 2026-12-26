@@ -2,6 +2,7 @@ import { FC, useState, useEffect, useCallback } from 'react';
 import { useNavigate, useParams } from 'react-router-dom';
 import { createService, fetchService, updateService, checkPaths } from '../../api/services.api';
 import { DomainsInput } from '../../components/DomainsInput/DomainsInput';
+import { PostInstallCommands } from '../../components/PostInstallCommands/PostInstallCommands';
 import { useNotification } from '../../contexts/NotificationContext';
 import { defaultVerificationEmail, emailCoversDomain } from '../../helpers/verificationEmail';
 import type { CertType, Service, ServiceFormData, VerificationMethod, PathCheckResult } from '../../types/service.types';
@@ -22,6 +23,7 @@ const EMPTY_FORM: ServiceFormData = {
   restart_ssh_host: '',
   restart_ssh_user: '',
   restart_ssh_password: '',
+  restart_ssh_sudo: false,
   verification_method: 'email',
   verification_email: '',
   verification_emails: {},
@@ -126,6 +128,7 @@ export const ServiceFormScreen: FC = () => {
           restart_ssh_host: service.restart_ssh_host ?? '',
           restart_ssh_user: service.restart_ssh_user ?? '',
           restart_ssh_password: service.restart_ssh_password ?? '',
+          restart_ssh_sudo: service.restart_ssh_sudo ?? false,
           verification_method: service.verification_method,
           verification_email: '', // moved into verification_emails
           verification_emails: customEmails(service),
@@ -197,8 +200,7 @@ export const ServiceFormScreen: FC = () => {
     const e: Record<string, string> = {};
     if (!form.name.trim()) e.name = 'Service name is required';
     if (form.domains.length === 0) e.domains = 'At least one domain is required';
-    if (!form.cert_path.trim()) e.cert_path = 'Certificate path is required';
-    if (form.split_files) {
+    if (form.split_files && form.cert_path.trim()) {
       if (!form.key_path.trim()) e.key_path = 'Private key path is required';
     }
     if (isSelfSigned && !(form.validity_days >= 1 && form.validity_days <= 3650)) {
@@ -393,7 +395,7 @@ export const ServiceFormScreen: FC = () => {
             /* ── Combined PEM mode ─────────────────────────────── */
             <div className="form-group">
               <div className="path-label-row">
-                <label htmlFor="cert_path">Certificate File Path *</label>
+                <label htmlFor="cert_path">Certificate File Path</label>
                 <PathStatusIcon status={certPathStatus} />
               </div>
               <input
@@ -415,7 +417,7 @@ export const ServiceFormScreen: FC = () => {
             <>
               <div className="form-group">
                 <div className="path-label-row">
-                  <label htmlFor="cert_path">Fullchain File *</label>
+                  <label htmlFor="cert_path">Fullchain File</label>
                   <PathStatusIcon status={certPathStatus} />
                 </div>
                 <input
@@ -433,7 +435,7 @@ export const ServiceFormScreen: FC = () => {
 
               <div className="form-group">
                 <div className="path-label-row">
-                  <label htmlFor="key_path">Private Key File *</label>
+                  <label htmlFor="key_path">Private Key File</label>
                   <PathStatusIcon status={keyPathStatus} />
                 </div>
                 <input
@@ -451,22 +453,20 @@ export const ServiceFormScreen: FC = () => {
             </>
           )}
 
-          <div className="form-group">
-            <label htmlFor="restart_command">Post-install Commands</label>
-            <textarea
-              id="restart_command"
-              className="script-input"
-              rows={5}
-              spellCheck={false}
-              value={form.restart_command}
-              onChange={(e) => set('restart_command', e.target.value)}
-              placeholder={'systemctl restart nginx\n/opt/scripts/after-cert.sh'}
-            />
-            <span className="field-hint">
-              Commands or a whole shell script, run after the certificate is installed. It stops at the first command that fails.
-              Available variables: <code>$CERT_FILE</code>, <code>$KEY_FILE</code>, <code>$CERT_DOMAIN</code>.
-            </span>
-          </div>
+          <span className="field-hint" style={{ display: 'block' }}>
+            Leave the path empty to let CertManager keep the files in its own data folder: enough when a template
+            or your commands copy them where they are needed, for example on another server.
+          </span>
+        </div>
+
+        {/* Post-install commands */}
+        <div className="card form-card">
+          <h3 className="form-section-title">After Installation</h3>
+
+          <PostInstallCommands
+            value={form.restart_command}
+            onChange={(command) => set('restart_command', command)}
+          />
 
           <div className="form-group">
             <label htmlFor="restart_ssh_host">SSH Host <span style={{ fontWeight: 400, color: 'var(--text-muted)' }}>(optional)</span></label>
@@ -478,7 +478,7 @@ export const ServiceFormScreen: FC = () => {
               placeholder="192.168.1.10 or server.example.com"
             />
             <span className="field-hint">
-              If set, the commands above are executed on this remote host via SSH. Leave blank to run locally.
+              If set, certificate and commands are sent to this host via SSH. Slow logins (e.g. LDAP) are fine. Leave blank to run locally.
             </span>
           </div>
 
@@ -505,9 +505,20 @@ export const ServiceFormScreen: FC = () => {
               />
             </div>
           </div>
-          <span className="field-hint" style={{ marginTop: -8, display: 'block' }}>
-            With SSH Host set: connects via SSH (uses sshpass if password is given). Without SSH Host: runs the commands locally via <code>sudo -S</code> using the password above.
-          </span>
+          {form.restart_ssh_host.trim() ? (
+            <label className="checkbox-row">
+              <input
+                type="checkbox"
+                checked={form.restart_ssh_sudo}
+                onChange={(e) => set('restart_ssh_sudo', e.target.checked)}
+              />
+              Run as root with <code>sudo</code> on that host, using the same password
+            </label>
+          ) : (
+            <span className="field-hint" style={{ marginTop: -8, display: 'block' }}>
+              Without SSH Host, a password here means running the commands locally via <code>sudo -S</code>.
+            </span>
+          )}
         </div>
 
         {/* Verification */}

@@ -59,6 +59,7 @@ class Services
             'ca_path'             => '',
             'key_path'            => '',
             'webroot_path'        => '',
+            'restart_ssh_sudo'    => false, // run the commands as root on the SSH host
             'restart_command'     => '', // one command or a multi-line shell script
             'verification_method' => 'http',
             'verification_email'  => '', // legacy: single address for the whole service

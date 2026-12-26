@@ -28,6 +28,7 @@ export interface Service {
   restart_ssh_host: string;
   restart_ssh_user: string;
   restart_ssh_password: string;
+  restart_ssh_sudo?: boolean;
   verification_method: VerificationMethod;
   /** Legacy single address, superseded by verification_emails. */
   verification_email: string;
@@ -56,6 +57,8 @@ export interface ServiceFormData {
   restart_ssh_host: string;
   restart_ssh_user: string;
   restart_ssh_password: string;
+  /** Run the commands as root on the SSH host. */
+  restart_ssh_sudo: boolean;
   verification_method: VerificationMethod;
   verification_email: string;
   verification_emails: Record<string, string>;
@@ -75,7 +78,7 @@ export interface CertActionResult {
 
 export type RestartOutcome =
   | { state: 'finished'; output: string; exit_code: number }
-  /** The script was killed or outlived the wait, usually by restarting the web server. */
+  /** The script was cut short, usually by the web server restart it caused. */
   | { state: 'interrupted' };
 
 export interface Settings {

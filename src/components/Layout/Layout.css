@@ -63,6 +63,27 @@
   border-top: 1px solid var(--border);
 }
 
+.sidebar-user {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 10px 12px 10px 20px;
+  border-top: 1px solid var(--border);
+}
+
+.sidebar-user-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text-secondary);
+}
+
+.sidebar-warning {
+  font-size: 12px;
+  color: var(--accent-yellow);
+}
+
 .version-tag {
   font-size: 11px;
   color: var(--text-muted);
@@ -86,12 +107,17 @@
   }
   .sidebar-logo span,
   .sidebar-link span,
+  .sidebar-user-name,
   .sidebar-footer {
     display: none;
   }
   .sidebar-logo {
     justify-content: center;
     padding: 20px 8px;
+  }
+  .sidebar-user {
+    justify-content: center;
+    padding: 10px 0;
   }
   .sidebar-link {
     justify-content: center;

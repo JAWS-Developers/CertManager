@@ -178,3 +178,23 @@ input.input-error:focus {
   cursor: pointer;
   flex-shrink: 0;
 }
+
+.verification-email-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  gap: 12px;
+  align-items: center;
+}
+
+.verification-email-row label {
+  margin-bottom: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.script-input {
+  font-family: monospace;
+  font-size: 13px;
+  resize: vertical;
+}

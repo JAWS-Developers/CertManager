@@ -5,12 +5,14 @@ import {
   requestCertificate,
   verifyCertificate,
   installCertificate,
+  restartService,
   renewCertificate,
   getCertStatus,
   readInbox,
   resendVerification,
 } from '../../api/certificates.api';
 import { StatusBadge } from '../../components/StatusBadge/StatusBadge';
+import { defaultVerificationEmail, emailCoversDomain } from '../../helpers/verificationEmail';
 import { useNotification } from '../../contexts/NotificationContext';
 import type { Service, CertActionResult, InboxEmail } from '../../types/service.types';
 import './ServiceDetailScreen.css';
@@ -44,6 +46,7 @@ export const ServiceDetailScreen: FC = () => {
   const [actionLoading, setActionLoading] = useState(false);
   const [logs, setLogs] = useState<LogEntry[]>([]);
   const [lastResult, setLastResult] = useState<CertActionResult | null>(null);
+  const [restartOutput, setRestartOutput] = useState('');
   const [inboxEmails, setInboxEmails] = useState<InboxEmail[] | null>(null);
   const [inboxLoading, setInboxLoading] = useState(false);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
@@ -68,12 +71,38 @@ export const ServiceDetailScreen: FC = () => {
 
   useEffect(() => { load(); }, [load]);
 
+  // Kept apart from the install result: the certificate is already in place, so
+  // a problem here must not read as a failed installation.
+  const runPostInstall = async (serviceId: string) => {
+    addLog('Running post-install commands… (the server may be unreachable for a moment)');
+    try {
+      const outcome = await restartService(serviceId);
+      if (outcome.state === 'interrupted') {
+        addLog('The server is online, but the commands reported no result: normal if they restarted this web server, otherwise check them.', 'warning');
+        notify('Certificate installed, server back online', 'success');
+        return;
+      }
+      setRestartOutput(outcome.output);
+      if (outcome.exit_code === 0) {
+        addLog('Post-install commands completed.', 'success');
+      } else {
+        addLog(`Post-install commands failed (exit code ${outcome.exit_code}).`, 'error');
+        notify('Certificate installed, but the post-install commands failed', 'error');
+      }
+    } catch (e: unknown) {
+      const msg = e instanceof Error ? e.message : 'Post-install commands failed';
+      addLog(msg, 'error');
+      notify(msg, 'error');
+    }
+  };
+
   const handleAction = async (
     label: string,
     fn: (serviceId: string) => Promise<CertActionResult>,
   ) => {
     if (!id) return;
     setActionLoading(true);
+    setRestartOutput('');
     addLog(`Starting: ${label}…`);
     try {
       const result = await fn(id);
@@ -81,6 +110,7 @@ export const ServiceDetailScreen: FC = () => {
       if (result.success) {
         addLog(result.message ?? `${label} completed successfully.`, 'success');
         notify(`${label} successful`, 'success');
+        if (result.restart_required) await runPostInstall(id);
       } else {
         addLog(result.error ?? `${label} failed.`, 'error');
         notify(result.error ?? `${label} failed`, 'error');
@@ -178,9 +208,11 @@ export const ServiceDetailScreen: FC = () => {
   if (!service) return null;
 
   const days = daysUntilExpiry(service.cert_expiry);
-  const canRequest = service.cert_status === 'none' || service.cert_status === 'error' || service.cert_status === 'cancelled';
-  const canVerify = service.cert_status === 'pending_validation';
-  const canInstall = service.cert_status === 'pending_validation' || service.cert_status === 'issued';
+  const isSelfSigned = service.cert_type === 'selfsigned';
+  const canRequest = service.cert_status === 'none' || service.cert_status === 'error' || service.cert_status === 'cancelled'
+    || (isSelfSigned && service.cert_status === 'pending_validation'); // left over from a ZeroSSL request
+  const canVerify = !isSelfSigned && service.cert_status === 'pending_validation';
+  const canInstall = service.cert_status === 'pending_validation' || service.cert_status === 'issued' || (isSelfSigned && service.cert_status === 'expiring_soon');
   const canRenew = service.cert_status === 'issued' || service.cert_status === 'expiring_soon' || service.cert_status === 'expired';
 
   return (
@@ -255,7 +287,7 @@ export const ServiceDetailScreen: FC = () => {
               {canRequest && (
                 <button
                   className="btn-primary cert-action-btn"
-                  onClick={() => handleAction('Request Certificate', requestCertificate)}
+                  onClick={() => handleAction(isSelfSigned ? 'Generate Certificate' : 'Request Certificate', requestCertificate)}
                   disabled={actionLoading}
                 >
                   {actionLoading ? <span className="spinner" /> : (
@@ -263,7 +295,7 @@ export const ServiceDetailScreen: FC = () => {
                       <circle cx="12" cy="12" r="10"/><line x1="12" y1="8" x2="12" y2="16"/><line x1="8" y1="12" x2="16" y2="12"/>
                     </svg>
                   )}
-                  Request Certificate
+                  {isSelfSigned ? 'Generate Certificate' : 'Request Certificate'}
                 </button>
               )}
 
@@ -320,7 +352,7 @@ export const ServiceDetailScreen: FC = () => {
                 <button
                   className="btn-success cert-action-btn"
                   onClick={() => handleAction('Install Certificate', installCertificate)}
-                  disabled={actionLoading || !service.cert_status || (service.cert_status !== 'issued' && service.cert_status !== 'pending_validation')}
+                  disabled={actionLoading}
                 >
                   {actionLoading ? <span className="spinner" /> : (
                     <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
@@ -329,7 +361,7 @@ export const ServiceDetailScreen: FC = () => {
                       <line x1="12" y1="15" x2="12" y2="3"/>
                     </svg>
                   )}
-                  Download &amp; Install
+                  {isSelfSigned ? 'Install' : 'Download & Install'}
                 </button>
               )}
 
@@ -359,8 +391,8 @@ export const ServiceDetailScreen: FC = () => {
                     Validation URL: <a href={lastResult.validation_url} target="_blank" rel="noreferrer">{lastResult.validation_url}</a>
                   </div>
                 )}
-                {lastResult.restart_output && (
-                  <pre className="restart-output">{lastResult.restart_output}</pre>
+                {restartOutput && (
+                  <pre className="restart-output">{restartOutput}</pre>
                 )}
               </div>
             )}
@@ -465,30 +497,46 @@ export const ServiceDetailScreen: FC = () => {
             </div>
 
             <div className="info-row">
-              <span className="info-label">Verification Method</span>
+              <span className="info-label">Certificate Type</span>
               <span style={{ color: 'var(--text-primary)', fontSize: 14 }}>
-                {service.verification_method === 'http' ? '🌐 HTTP File' : '📧 Email'}
+                {isSelfSigned ? `Self-signed (${service.validity_days ?? 365} days)` : 'ZeroSSL'}
               </span>
             </div>
 
-            {service.verification_method === 'http' && service.webroot_path && (
+            {!isSelfSigned && (
+              <div className="info-row">
+                <span className="info-label">Verification Method</span>
+                <span style={{ color: 'var(--text-primary)', fontSize: 14 }}>
+                  {service.verification_method === 'http' ? '🌐 HTTP File' : '📧 Email'}
+                </span>
+              </div>
+            )}
+
+            {!isSelfSigned && service.verification_method === 'http' && service.webroot_path && (
               <div className="info-row">
                 <span className="info-label">Webroot Path</span>
                 <code className="info-code">{service.webroot_path}</code>
               </div>
             )}
 
-            {service.verification_method === 'email' && service.verification_email && (
+            {!isSelfSigned && service.verification_method === 'email' && (
               <div className="info-row">
-                <span className="info-label">Verification Email</span>
-                <span style={{ color: 'var(--text-primary)', fontSize: 14 }}>{service.verification_email}</span>
+                <span className="info-label">Verification Emails</span>
+                <div className="domains-list">
+                  {[...new Set(service.domains.map((d) => (
+                    service.verification_emails?.[d]
+                    || (emailCoversDomain(service.verification_email, d) ? service.verification_email : defaultVerificationEmail(d))
+                  )))].map((email) => (
+                    <span key={email} className="tag">{email}</span>
+                  ))}
+                </div>
               </div>
             )}
 
             {service.restart_command && (
               <div className="info-row">
-                <span className="info-label">Restart Command</span>
-                <code className="info-code">{service.restart_command}</code>
+                <span className="info-label">Post-install Commands</span>
+                <code className="info-code" style={{ whiteSpace: 'pre-wrap' }}>{service.restart_command}</code>
               </div>
             )}
 
@@ -503,11 +551,11 @@ export const ServiceDetailScreen: FC = () => {
             <h3 style={{ marginBottom: 16 }}>Certificate Workflow</h3>
             <div className="workflow-steps">
               {[
-                { num: 1, label: 'Request', desc: 'Generate CSR and request cert from ZeroSSL', done: service.cert_status !== 'none' },
+                { num: 1, label: isSelfSigned ? 'Generate' : 'Request', desc: isSelfSigned ? 'Create the key and the self-signed certificate' : 'Generate CSR and request cert from ZeroSSL', done: service.cert_status !== 'none' },
                 { num: 2, label: 'Verify', desc: 'Prove domain ownership via HTTP file or email', done: service.cert_status === 'issued' || service.cert_status === 'expiring_soon' },
                 { num: 3, label: 'Install', desc: 'Download, bundle, and install to cert path', done: service.cert_status === 'issued' || service.cert_status === 'expiring_soon' },
-                { num: 4, label: 'Restart', desc: 'Execute restart command automatically', done: service.cert_status === 'issued' || service.cert_status === 'expiring_soon' },
-              ].map((step) => (
+                { num: 4, label: 'Post-install', desc: 'Run the post-install commands automatically', done: service.cert_status === 'issued' || service.cert_status === 'expiring_soon' },
+              ].filter((step) => !(isSelfSigned && step.num === 2)).map((step) => (
                 <div key={step.num} className={`workflow-step ${step.done ? 'done' : ''}`}>
                   <div className="step-num">{step.done ? '✓' : step.num}</div>
                   <div className="step-content">

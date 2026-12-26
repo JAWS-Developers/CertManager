@@ -1,22 +1,22 @@
-import { API_BASE } from '../config/config';
+import { apiFetch } from './http';
 import type { Service, ServiceFormData, PathsValidationResult } from '../types/service.types';
 
 const headers = { 'Content-Type': 'application/json' };
 
 export async function fetchServices(): Promise<Service[]> {
-  const res = await fetch(`${API_BASE}/services.php`);
+  const res = await apiFetch('/services.php');
   const data = await res.json();
   return data.services ?? [];
 }
 
 export async function fetchService(id: string): Promise<Service | null> {
-  const res = await fetch(`${API_BASE}/services.php?id=${encodeURIComponent(id)}`);
+  const res = await apiFetch(`/services.php?id=${encodeURIComponent(id)}`);
   const data = await res.json();
   return data.service ?? null;
 }
 
 export async function createService(formData: ServiceFormData): Promise<Service> {
-  const res = await fetch(`${API_BASE}/services.php`, {
+  const res = await apiFetch('/services.php', {
     method: 'POST',
     headers,
     body: JSON.stringify({ action: 'create', ...formData }),
@@ -27,7 +27,7 @@ export async function createService(formData: ServiceFormData): Promise<Service>
 }
 
 export async function updateService(id: string, formData: Partial<ServiceFormData>): Promise<Service> {
-  const res = await fetch(`${API_BASE}/services.php`, {
+  const res = await apiFetch('/services.php', {
     method: 'POST',
     headers,
     body: JSON.stringify({ action: 'update', id, ...formData }),
@@ -38,7 +38,7 @@ export async function updateService(id: string, formData: Partial<ServiceFormDat
 }
 
 export async function deleteService(id: string): Promise<void> {
-  const res = await fetch(`${API_BASE}/services.php`, {
+  const res = await apiFetch('/services.php', {
     method: 'POST',
     headers,
     body: JSON.stringify({ action: 'delete', id }),
@@ -54,7 +54,7 @@ export async function checkPaths(
   splitFiles?: boolean,
   keyPath?: string,
 ): Promise<PathsValidationResult> {
-  const res = await fetch(`${API_BASE}/services.php`, {
+  const res = await apiFetch('/services.php', {
     method: 'POST',
     headers,
     body: JSON.stringify({

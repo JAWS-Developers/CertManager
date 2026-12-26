@@ -371,7 +371,7 @@ export const SettingsScreen: FC = () => {
               <div className="how-num">1</div>
               <div>
                 <strong>Create a Service</strong>
-                <p>Define the domains, certificate path, and restart command for each of your web services.</p>
+                <p>Define the domains, certificate path, and post-install commands for each of your web services.</p>
               </div>
             </div>
             <div className="how-step">
@@ -385,7 +385,7 @@ export const SettingsScreen: FC = () => {
               <div className="how-num">3</div>
               <div>
                 <strong>Auto-Verify via Email</strong>
-                <p>ZeroSSL sends a verification email to <code>webmaster@</code> at your domain. CertManager polls the configured IMAP inbox and clicks the verification link automatically.</p>
+                <p>ZeroSSL sends a verification email to <code>webmaster@</code> at each of your domains. CertManager polls the configured IMAP inbox and clicks the verification link automatically.</p>
               </div>
             </div>
             <div className="how-step">

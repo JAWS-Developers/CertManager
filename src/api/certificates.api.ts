@@ -1,10 +1,10 @@
-import { API_BASE } from '../config/config';
-import type { CertActionResult, ReadInboxResult, Settings } from '../types/service.types';
+import { apiFetch } from './http';
+import type { CertActionResult, ReadInboxResult, RestartOutcome, Settings } from '../types/service.types';
 
 const headers = { 'Content-Type': 'application/json' };
 
 export async function requestCertificate(serviceId: string): Promise<CertActionResult> {
-  const res = await fetch(`${API_BASE}/cert.php`, {
+  const res = await apiFetch('/cert.php', {
     method: 'POST',
     headers,
     body: JSON.stringify({ action: 'request', service_id: serviceId }),
@@ -13,7 +13,7 @@ export async function requestCertificate(serviceId: string): Promise<CertActionR
 }
 
 export async function verifyCertificate(serviceId: string): Promise<CertActionResult> {
-  const res = await fetch(`${API_BASE}/cert.php`, {
+  const res = await apiFetch('/cert.php', {
     method: 'POST',
     headers,
     body: JSON.stringify({ action: 'verify', service_id: serviceId }),
@@ -22,7 +22,7 @@ export async function verifyCertificate(serviceId: string): Promise<CertActionRe
 }
 
 export async function installCertificate(serviceId: string): Promise<CertActionResult> {
-  const res = await fetch(`${API_BASE}/cert.php`, {
+  const res = await apiFetch('/cert.php', {
     method: 'POST',
     headers,
     body: JSON.stringify({ action: 'install', service_id: serviceId }),
@@ -30,8 +30,51 @@ export async function installCertificate(serviceId: string): Promise<CertActionR
   return res.json();
 }
 
+const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+const RESTART_POLL_MS = 2000;
+const RESTART_MAX_POLLS = 45;
+/** Polls to allow a reachable server to finish the script before giving up on it. */
+const RESTART_GRACE_POLLS = 5;
+
+/**
+ * Run the service's post-install commands.
+ *
+ * If they restart the web server that serves this app, the request is cut
+ * off. That is expected, so wait for the server and ask it what happened.
+ */
+export async function restartService(serviceId: string): Promise<RestartOutcome> {
+  const restartId = `${Date.now()}-${Math.random().toString(36).slice(2)}`;
+
+  const res = await apiFetch('/cert.php', {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({ action: 'restart', service_id: serviceId, restart_id: restartId }),
+  }).catch(() => null);
+  // No JSON body means a proxy answered in place of the restarting backend
+  const data = await res?.json().catch(() => null);
+  if (data?.success) return data.restart;
+  if (data) throw new Error(data.error ?? 'Post-install commands failed');
+
+  let reachablePolls = 0;
+  for (let i = 0; i < RESTART_MAX_POLLS; i++) {
+    await sleep(RESTART_POLL_MS);
+    const status = await apiFetch(
+      `/cert.php?action=restart_status&service_id=${encodeURIComponent(serviceId)}`,
+    ).then((r) => r.json()).catch(() => null);
+    if (!status?.success) continue;
+
+    if (status.restart?.id !== restartId) {
+      throw new Error('The request to run the post-install commands did not reach the server');
+    }
+    if (status.restart.state === 'finished') return status.restart;
+    if (++reachablePolls >= RESTART_GRACE_POLLS) return { state: 'interrupted' };
+  }
+  throw new Error('No result from the server: it is unreachable since the post-install commands started');
+}
+
 export async function renewCertificate(serviceId: string): Promise<CertActionResult> {
-  const res = await fetch(`${API_BASE}/cert.php`, {
+  const res = await apiFetch('/cert.php', {
     method: 'POST',
     headers,
     body: JSON.stringify({ action: 'renew', service_id: serviceId }),
@@ -44,7 +87,7 @@ export async function renewCertificate(serviceId: string): Promise<CertActionRes
  * the links and DCV codes found in them WITHOUT clicking anything.
  */
 export async function readInbox(serviceId: string): Promise<ReadInboxResult> {
-  const res = await fetch(`${API_BASE}/cert.php`, {
+  const res = await apiFetch('/cert.php', {
     method: 'POST',
     headers,
     body: JSON.stringify({ action: 'read_inbox', service_id: serviceId }),
@@ -57,7 +100,7 @@ export async function readInbox(serviceId: string): Promise<ReadInboxResult> {
  * associated with a service (useful when the original email was deleted).
  */
 export async function resendVerification(serviceId: string): Promise<CertActionResult> {
-  const res = await fetch(`${API_BASE}/cert.php`, {
+  const res = await apiFetch('/cert.php', {
     method: 'POST',
     headers,
     body: JSON.stringify({ action: 'resend_verification', service_id: serviceId }),
@@ -66,18 +109,18 @@ export async function resendVerification(serviceId: string): Promise<CertActionR
 }
 
 export async function getCertStatus(serviceId: string): Promise<CertActionResult & { cert?: unknown }> {
-  const res = await fetch(`${API_BASE}/cert.php?action=status&service_id=${encodeURIComponent(serviceId)}`);
+  const res = await apiFetch(`/cert.php?action=status&service_id=${encodeURIComponent(serviceId)}`);
   return res.json();
 }
 
 export async function fetchSettings(): Promise<Settings> {
-  const res = await fetch(`${API_BASE}/settings.php`);
+  const res = await apiFetch('/settings.php');
   const data = await res.json();
   return data.settings ?? { has_api_key: false, has_imap_config: false };
 }
 
 export async function saveSettings(settings: Record<string, string | number>): Promise<void> {
-  const res = await fetch(`${API_BASE}/settings.php`, {
+  const res = await apiFetch('/settings.php', {
     method: 'POST',
     headers,
     body: JSON.stringify(settings),
@@ -95,7 +138,7 @@ export async function testImapConnection(
     imap_password: string;
   }>
 ): Promise<{ message: string }> {
-  const res = await fetch(`${API_BASE}/settings.php`, {
+  const res = await apiFetch('/settings.php', {
     method: 'POST',
     headers,
     body: JSON.stringify({ action: 'test_imap', ...imapSettings }),

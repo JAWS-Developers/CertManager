@@ -1,7 +1,13 @@
+import { API_BASE } from '../config/config';
 import { apiFetch } from './http';
 import type { CertActionResult, ReadInboxResult, RestartOutcome, Settings } from '../types/service.types';
 
 const headers = { 'Content-Type': 'application/json' };
+
+/** Public link (no login) to download the certificate, without its private key. */
+export function publicCertUrl(serviceId: string): string {
+  return `${window.location.origin}${API_BASE}/public-cert.php?id=${encodeURIComponent(serviceId)}`;
+}
 
 export async function requestCertificate(serviceId: string): Promise<CertActionResult> {
   const res = await apiFetch('/cert.php', {

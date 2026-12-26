@@ -8,6 +8,7 @@ import {
   restartService,
   renewCertificate,
   getCertStatus,
+  publicCertUrl,
   readInbox,
   resendVerification,
 } from '../../api/certificates.api';
@@ -138,6 +139,16 @@ export const ServiceDetailScreen: FC = () => {
       notify('Failed to refresh status', 'error');
     } finally {
       setActionLoading(false);
+    }
+  };
+
+  const handleCopyCertLink = async () => {
+    if (!id) return;
+    try {
+      await navigator.clipboard.writeText(publicCertUrl(id));
+      notify('Link copied', 'success');
+    } catch {
+      notify('Copy failed: right-click the download button and copy its link', 'error');
     }
   };
 
@@ -381,6 +392,29 @@ export const ServiceDetailScreen: FC = () => {
                 </button>
               )}
             </div>
+
+            {/* Public certificate */}
+            {canRenew && (
+              <div className="public-cert">
+                <div className="public-cert-actions">
+                  <a className="btn-secondary" href={publicCertUrl(service.id)} target="_blank" rel="noreferrer">
+                    ⬇ Download certificate
+                  </a>
+                  <button className="btn-secondary" onClick={handleCopyCertLink}>🔗 Copy link</button>
+                </div>
+                <p>
+                  Public certificate only, without the private key. The link works without login.
+                  {isSelfSigned && (
+                    <>
+                      {' '}To avoid browser warnings, open the file on each computer and install it.
+                      {' '}<strong>Windows:</strong> Install Certificate → Local Machine → Trusted Root Certification Authorities.
+                      {' '}<strong>macOS:</strong> add it to the System keychain and set it to Always Trust.
+                      {' '}Repeat after every renewal.
+                    </>
+                  )}
+                </p>
+              </div>
+            )}
 
             {/* Last result */}
             {lastResult && (

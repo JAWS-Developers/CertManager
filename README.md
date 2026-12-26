@@ -10,6 +10,7 @@ A web application for managing SSL/TLS certificates via the [ZeroSSL](https://ze
 - **Automatic Certificate Issuance** – Generates a CSR, requests a 90-day certificate from ZeroSSL, handles domain verification (HTTP file or email), downloads the certificate, and installs it automatically.
 - **One-click Renewal** – Before expiry, click *Renew* to replace the old certificate with a fresh one.
 - **Self-signed Certificates** – Created locally for domains and IP addresses, without ZeroSSL.
+- **Certificate Download** – Button and login-free link to download the public certificate (never the key), e.g. to trust a self-signed one on a computer.
 - **Post-install Commands** – After installation, one or more commands (or a whole shell script) are executed, e.g. `systemctl restart nginx`. They may restart the web server that serves CertManager itself: the page waits for it to come back.
 - **OIDC Login** – Optional single sign-on through any OpenID Connect provider, e.g. authentik.
 - **Dashboard** – Overview of all services with certificate status, expiry countdown, and quick-action links.

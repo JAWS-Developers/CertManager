@@ -237,23 +237,6 @@ function actionRequest(array $service, CertManager $certManager): void
     }
 }
 
-/**
- * Where the certificate of a service is written: the configured path(s) or, when
- * there is none, two files in the application's own data directory.
- *
- * @return array{0: string, 1: string} Certificate and key path; the same path twice
- *                                     when both go into a single file.
- */
-function installPaths(array $service): array
-{
-    $certPath = $service['cert_path'] ?? '';
-    if ($certPath === '') {
-        $dir = CERTS_DIR . $service['id'];
-        return ["{$dir}/cert.pem", "{$dir}/key.pem"];
-    }
-    return [$certPath, !empty($service['split_files']) ? ($service['key_path'] ?? '') : $certPath];
-}
-
 function isSelfSigned(array $service): bool
 {
     return ($service['cert_type'] ?? 'zerossl') === 'selfsigned';

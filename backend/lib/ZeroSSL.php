@@ -31,27 +31,19 @@ class ZeroSSL
     /**
      * Initiate domain validation.
      *
-     * @param string       $certId          ZeroSSL certificate ID.
-     * @param string       $method          EMAIL | HTTP_CSR_HASH | CNAME_CSR_HASH
-     * @param string|array $validationEmail For EMAIL method: a single email address,
-     *                                      or an associative array [domain => email]
-     *                                      (only the first value is used; the
-     *                                      /challenges endpoint requires a flat
-     *                                      validation_email=email parameter).
+     * @param string       $certId ZeroSSL certificate ID.
+     * @param string       $method EMAIL | HTTP_CSR_HASH | CNAME_CSR_HASH
+     * @param list<string> $emails For EMAIL: one address per certificate domain,
+     *                             in the same order as the certificate's domains.
+     *                             /challenges takes them as a single
+     *                             comma-separated validation_email parameter.
      */
-    public function initiateVerification(string $certId, string $method, string|array $validationEmail = '', array $domains = []): array
+    public function initiateVerification(string $certId, string $method, array $emails = []): array
     {
         $payload = ['validation_method' => $method];
 
         if ($method === 'EMAIL') {
-            // The /challenges endpoint only accepts a flat validation_email=email
-            // parameter — per-domain bracket keys cause missing_validation_email.
-            if (is_string($validationEmail) && $validationEmail !== '') {
-                $payload['validation_email'] = implode(',', array_fill(0, count($domains), $validationEmail));
-            } elseif (is_array($validationEmail) && !empty($validationEmail)) {
-                // Flat: use the first (or only) email value from the map
-                $payload['validation_email'] = reset($validationEmail);
-            }
+            $payload['validation_email'] = implode(',', $emails);
         }
         return $this->request('POST', "/certificates/{$certId}/challenges", $payload);
     }

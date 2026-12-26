@@ -5,6 +5,7 @@ require_once __DIR__ . '/../lib/Services.php';
 require_once __DIR__ . '/../lib/ZeroSSL.php';
 require_once __DIR__ . '/../lib/CertManager.php';
 require_once __DIR__ . '/../lib/ImapMailbox.php';
+require_once __DIR__ . '/../lib/VerificationEmails.php';
 
 $serviceStore = new Services(SERVICES_FILE);
 $certManager  = new CertManager();
@@ -46,7 +47,7 @@ function handleGet(): void
     $action    = $_GET['action'] ?? 'status';
     $serviceId = $_GET['service_id'] ?? null;
 
-    if ($action === 'status') {
+    if ($action === 'status' || $action === 'restart_status') {
         if (!$serviceId) {
             http_response_code(400);
             echo json_encode(['success' => false, 'error' => 'service_id is required']);
@@ -56,6 +57,10 @@ function handleGet(): void
         if (!$service) {
             http_response_code(404);
             echo json_encode(['success' => false, 'error' => 'Service not found']);
+            return;
+        }
+        if ($action === 'restart_status') {
+            echo json_encode(['success' => true, 'restart' => $service['last_restart'] ?? null]);
             return;
         }
         if (empty($service['cert_id'])) {
@@ -110,6 +115,9 @@ function handlePost(array $input): void
             break;
         case 'install':
             actionInstall($service, $certManager);
+            break;
+        case 'restart':
+            actionRestart($service, $certManager, (string) ($input['restart_id'] ?? ''));
             break;
         case 'renew':
             actionRenew($service, $certManager);
@@ -171,6 +179,9 @@ function actionRequest(array $service, CertManager $certManager): void
             'cert_status'    => 'pending_validation',
             'private_key'    => $privateKey,
             'validation'     => $validationDetails,
+            // ZeroSSL matches verification emails to domains by position, so keep
+            // the list as requested even if the service is edited afterwards
+            'cert_domains'   => $domains,
             'cert_expiry'    => null,
         ]);
 
@@ -181,17 +192,9 @@ function actionRequest(array $service, CertManager $certManager): void
             $result = handleHttpValidation($service, $certId, $validationDetails, $certManager, $zerossl);
             echo json_encode($result);
         } else {
-            // EMAIL verification — the ZeroSSL challenges endpoint accepts a flat
-            // validation_email=email parameter (single address for all domains).
-            $email = $service['verification_email'] ?? '';
-
-            if (empty($email)) {
-                http_response_code(400);
-                echo json_encode(['success' => false, 'error' => 'Verification email address is not configured for this service.']);
-                return;
-            }
-
-            $challenge = $zerossl->initiateVerification($certId, 'EMAIL', $email, $domains);
+            // EMAIL verification — one address per domain, each on its own domain
+            $emails    = VerificationEmails::resolve($domains, $service, $validationDetails);
+            $challenge = $zerossl->initiateVerification($certId, 'EMAIL', $emails);
 
             // Check whether ZeroSSL reported an error
             if (!empty($challenge['error'])) {
@@ -210,7 +213,7 @@ function actionRequest(array $service, CertManager $certManager): void
 
             echo json_encode([
                 'success'     => true,
-                'message'     => "Verification email sent to {$email}. Click \"Auto-Verify from Inbox\" once it arrives.",
+                'message'     => "Verification email sent to " . implode(', ', array_unique($emails)) . ". Click \"Auto-Verify from Inbox\" once it arrives.",
                 'cert_id'     => $certId,
                 'cert_status' => 'pending_validation',
                 'challenge'   => $challenge,
@@ -326,16 +329,7 @@ function actionInstall(array $service, CertManager $certManager): void
             $certManager->installCertificate($certPem, $caBundlePem, $privateKey, $certPath);
         }
 
-        // 4. Execute restart command
-        $restartCommand = $service['restart_command'] ?? '';
-        $cmdResult      = $certManager->executeCommand(
-            $restartCommand,
-            $service['restart_ssh_host']     ?? '',
-            $service['restart_ssh_user']     ?? '',
-            $service['restart_ssh_password'] ?? ''
-        );
-
-        // 5. Clean up HTTP validation file if present
+        // 4. Clean up HTTP validation file if present
         $webrootPath = $service['webroot_path'] ?? '';
         $validation  = $service['validation'] ?? [];
         $filename    = extractValidationFilename($validation, $service['domains'][0] ?? '');
@@ -343,7 +337,7 @@ function actionInstall(array $service, CertManager $certManager): void
             $certManager->removeValidationFile($webrootPath, $filename);
         }
 
-        // 6. Update service record
+        // 5. Update service record
         $serviceStore->update($service['id'], [
             'cert_status' => 'issued',
             'cert_expiry' => $cert['expires'] ?? null,
@@ -353,13 +347,50 @@ function actionInstall(array $service, CertManager $certManager): void
             'success'          => true,
             'message'          => 'Certificate installed successfully',
             'cert_expiry'      => $cert['expires'] ?? null,
-            'restart_output'   => $cmdResult['output'],
-            'restart_exit_code' => $cmdResult['exit_code'],
+            // The client runs the restart as a separate request: when the command
+            // restarts the web server serving this app, that connection is cut.
+            'restart_required' => trim($service['restart_command'] ?? '') !== '',
         ]);
     } catch (Throwable $e) {
         http_response_code(500);
         echo json_encode(['success' => false, 'error' => $e->getMessage()]);
     }
+}
+
+/**
+ * Run the service's restart command.
+ *
+ * The state is saved before and after the command: if the response is lost
+ * because the web server itself was restarted, the client reads the outcome
+ * through GET ?action=restart_status, using $restartId to recognise its run.
+ */
+function actionRestart(array $service, CertManager $certManager, string $restartId): void
+{
+    global $serviceStore;
+
+    // Keep going (and record the outcome) even if the connection drops
+    ignore_user_abort(true);
+
+    $serviceStore->update($service['id'], [
+        'last_restart' => ['id' => $restartId, 'state' => 'running'],
+    ]);
+
+    $result = $certManager->executeCommand(
+        $service['restart_command']      ?? '',
+        $service['restart_ssh_host']     ?? '',
+        $service['restart_ssh_user']     ?? '',
+        $service['restart_ssh_password'] ?? ''
+    );
+
+    $restart = [
+        'id'        => $restartId,
+        'state'     => 'finished',
+        'output'    => $result['output'],
+        'exit_code' => $result['exit_code'],
+    ];
+    $serviceStore->update($service['id'], ['last_restart' => $restart]);
+
+    echo json_encode(['success' => true, 'restart' => $restart], JSON_INVALID_UTF8_SUBSTITUTE);
 }
 
 function actionRenew(array $service, CertManager $certManager): void
@@ -450,21 +481,12 @@ function actionResendVerification(array $service): void
         return;
     }
 
-    $email = $service['verification_email'] ?? '';
-    if (empty($email)) {
-        http_response_code(400);
-        echo json_encode([
-            'success' => false,
-            'error'   => 'Verification email address is not configured for this service.',
-        ]);
-        return;
-    }
-
-    $domains = $service['domains'] ?? [];
+    $domains = $service['cert_domains'] ?? $service['domains'] ?? [];
 
     try {
         $zerossl   = getZeroSSL();
-        $challenge = $zerossl->initiateVerification($certId, 'EMAIL', $email, $domains);
+        $emails    = VerificationEmails::resolve($domains, $service, $service['validation'] ?? []);
+        $challenge = $zerossl->initiateVerification($certId, 'EMAIL', $emails);
 
         if (!empty($challenge['error'])) {
             $errMsg = is_array($challenge['error'])
@@ -480,7 +502,7 @@ function actionResendVerification(array $service): void
 
         echo json_encode([
             'success' => true,
-            'message' => "Verification email resent to {$email}.",
+            'message' => 'Verification email resent to ' . implode(', ', array_unique($emails)) . '.',
         ]);
     } catch (Throwable $e) {
         http_response_code(500);

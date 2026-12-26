@@ -22,3 +22,6 @@ dist-ssr
 *.njsproj
 *.sln
 *.sw?
+
+# Local secrets (OIDC client secret)
+backend/config.local.php

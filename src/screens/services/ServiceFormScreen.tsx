@@ -1,15 +1,19 @@
-import { FC, useState, useEffect, useRef, useCallback } from 'react';
+import { FC, useState, useEffect, useCallback } from 'react';
 import { useNavigate, useParams } from 'react-router-dom';
 import { createService, fetchService, updateService, checkPaths } from '../../api/services.api';
 import { DomainsInput } from '../../components/DomainsInput/DomainsInput';
+import { PostInstallCommands } from '../../components/PostInstallCommands/PostInstallCommands';
 import { useNotification } from '../../contexts/NotificationContext';
-import type { ServiceFormData, VerificationMethod, PathCheckResult } from '../../types/service.types';
+import { defaultVerificationEmail, emailCoversDomain } from '../../helpers/verificationEmail';
+import type { CertType, Service, ServiceFormData, VerificationMethod, PathCheckResult } from '../../types/service.types';
 import './ServiceFormScreen.css';
 
 const EMPTY_FORM: ServiceFormData = {
   name: '',
   description: '',
   domains: [],
+  cert_type: 'zerossl',
+  validity_days: 365,
   split_files: false,
   cert_path: '',
   ca_path: '',
@@ -19,21 +23,25 @@ const EMPTY_FORM: ServiceFormData = {
   restart_ssh_host: '',
   restart_ssh_user: '',
   restart_ssh_password: '',
+  restart_ssh_sudo: false,
   verification_method: 'email',
   verification_email: '',
+  verification_emails: {},
 };
 
 /**
- * Extract the registrable root domain (last two dot-separated parts).
- * Examples:
- *   example.com        → example.com
- *   www.example.com    → example.com
- *   sub.app.example.com → example.com
+ * Per-domain addresses of an existing service. Older services hold a single
+ * address: keep it, where custom, for the domains it can actually verify.
  */
-function rootDomain(domain: string): string {
-  const clean = domain.trim().toLowerCase().replace(/^https?:\/\//, '').split('/')[0];
-  const parts = clean.split('.');
-  return parts.length <= 2 ? clean : parts.slice(-2).join('.');
+function customEmails(service: Service): Record<string, string> {
+  const emails = { ...service.verification_emails };
+  const legacy = service.verification_email ?? '';
+  for (const domain of service.domains) {
+    if (!emails[domain] && emailCoversDomain(legacy, domain) && legacy !== defaultVerificationEmail(domain)) {
+      emails[domain] = legacy;
+    }
+  }
+  return emails;
 }
 
 // Statuses for a path field: idle | checking | ok | warn | error
@@ -96,10 +104,6 @@ export const ServiceFormScreen: FC = () => {
   const [keyPathStatus, setKeyPathStatus] = useState<PathStatus>(IDLE);
   const [webrootPathStatus, setWebrootPathStatus] = useState<PathStatus>(IDLE);
 
-  // Track the last email value that was set automatically so we know if the
-  // user has overridden it with something custom.
-  const autoDerivedEmailRef = useRef('');
-
   useEffect(() => {
     if (!isEdit || !id) return;
     fetchService(id)
@@ -113,6 +117,8 @@ export const ServiceFormScreen: FC = () => {
           name: service.name,
           description: service.description,
           domains: service.domains,
+          cert_type: service.cert_type ?? 'zerossl',
+          validity_days: service.validity_days ?? 365,
           split_files: service.split_files ?? false,
           cert_path: service.cert_path,
           ca_path: service.ca_path ?? '',
@@ -122,8 +128,10 @@ export const ServiceFormScreen: FC = () => {
           restart_ssh_host: service.restart_ssh_host ?? '',
           restart_ssh_user: service.restart_ssh_user ?? '',
           restart_ssh_password: service.restart_ssh_password ?? '',
+          restart_ssh_sudo: service.restart_ssh_sudo ?? false,
           verification_method: service.verification_method,
-          verification_email: service.verification_email,
+          verification_email: '', // moved into verification_emails
+          verification_emails: customEmails(service),
         });
       })
       .catch(() => notify('Failed to load service', 'error'))
@@ -131,23 +139,6 @@ export const ServiceFormScreen: FC = () => {
     // navigate and notify are stable refs — excluded intentionally
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [id, isEdit]);
-
-  // Auto-derive webmaster@<root-domain> whenever the first domain changes.
-  // Only overwrites the email if it is empty or still matches the previously
-  // auto-derived value (i.e. the user has not manually customised it).
-  useEffect(() => {
-    if (isEdit) return; // Don't auto-override when editing an existing service
-    if (form.domains.length === 0) return;
-    const derived = `webmaster@${rootDomain(form.domains[0])}`;
-    setForm((prev) => {
-      if (prev.verification_email === '' || prev.verification_email === autoDerivedEmailRef.current) {
-        autoDerivedEmailRef.current = derived;
-        return { ...prev, verification_email: derived };
-      }
-      return prev;
-    });
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [form.domains, isEdit]);
 
   /**
    * Call the backend validate_paths action and update the status badges.
@@ -203,19 +194,27 @@ export const ServiceFormScreen: FC = () => {
     }
   };
 
+  const isSelfSigned = form.cert_type === 'selfsigned';
+
   const validate = (): boolean => {
     const e: Record<string, string> = {};
     if (!form.name.trim()) e.name = 'Service name is required';
     if (form.domains.length === 0) e.domains = 'At least one domain is required';
-    if (!form.cert_path.trim()) e.cert_path = 'Certificate path is required';
-    if (form.split_files) {
+    if (form.split_files && form.cert_path.trim()) {
       if (!form.key_path.trim()) e.key_path = 'Private key path is required';
     }
-    if (form.verification_method === 'http' && !form.webroot_path.trim()) {
+    if (isSelfSigned && !(form.validity_days >= 1 && form.validity_days <= 3650)) {
+      e.validity_days = 'Enter a number of days between 1 and 3650';
+    }
+    if (!isSelfSigned && form.verification_method === 'http' && !form.webroot_path.trim()) {
       e.webroot_path = 'Webroot path is required for HTTP verification';
     }
-    if (form.verification_method === 'email' && !form.verification_email.trim()) {
-      e.verification_email = 'Verification email is required';
+    if (!isSelfSigned && form.verification_method === 'email') {
+      const wrong = form.domains.find((d) => {
+        const email = form.verification_emails[d]?.trim();
+        return email && !emailCoversDomain(email, d);
+      });
+      if (wrong) e.verification_emails = `The address for ${wrong} must be on that domain or its parent domain`;
     }
     // Block submit if we know a path is invalid
     if (certPathStatus.state === 'error') {
@@ -224,7 +223,7 @@ export const ServiceFormScreen: FC = () => {
     if (form.split_files && keyPathStatus.state === 'error') {
       e.key_path = keyPathStatus.message ?? 'Private key path is invalid';
     }
-    if (webrootPathStatus.state === 'error') {
+    if (!isSelfSigned && webrootPathStatus.state === 'error') {
       e.webroot_path = webrootPathStatus.message ?? 'Webroot path is invalid';
     }
     setErrors(e);
@@ -235,13 +234,22 @@ export const ServiceFormScreen: FC = () => {
     e.preventDefault();
     if (!validate()) return;
     setSaving(true);
+    // Drop empty entries and those of domains that were removed
+    const payload: ServiceFormData = {
+      ...form,
+      verification_emails: Object.fromEntries(
+        form.domains
+          .map((d) => [d, form.verification_emails[d]?.trim() ?? ''])
+          .filter(([, email]) => email !== ''),
+      ),
+    };
     try {
       if (isEdit && id) {
-        await updateService(id, form);
+        await updateService(id, payload);
         notify('Service updated successfully', 'success');
         navigate(`/services/${id}`);
       } else {
-        const service = await createService(form);
+        const service = await createService(payload);
         notify('Service created successfully', 'success');
         navigate(`/services/${service.id}`);
       }
@@ -286,6 +294,45 @@ export const ServiceFormScreen: FC = () => {
       </div>
 
       <form onSubmit={handleSubmit} noValidate>
+        {/* Certificate type */}
+        <div className="card form-card">
+          <h3 className="form-section-title">Certificate Type</h3>
+          <div className="radio-group">
+            {([
+              ['zerossl', 'ZeroSSL', 'Trusted by every browser; requires domain verification'],
+              ['selfsigned', 'Self-signed', 'Created here at once, also for IP addresses; browsers show a warning'],
+            ] as [CertType, string, string][]).map(([type, title, desc]) => (
+              <label key={type} className={`radio-option${form.cert_type === type ? ' selected' : ''}`}>
+                <input
+                  type="radio"
+                  name="cert_type"
+                  value={type}
+                  checked={form.cert_type === type}
+                  onChange={() => set('cert_type', type)}
+                />
+                <div className="radio-content">
+                  <strong>{title}</strong>
+                  <span>{desc}</span>
+                </div>
+              </label>
+            ))}
+          </div>
+          {isSelfSigned && (
+            <div className="form-group" style={{ marginTop: 16 }}>
+              <label htmlFor="validity_days">Validity (days)</label>
+              <input
+                id="validity_days"
+                type="number"
+                min={1}
+                max={3650}
+                value={form.validity_days || ''}
+                onChange={(e) => set('validity_days', Number(e.target.value))}
+              />
+              {errors.validity_days && <span className="field-error">{errors.validity_days}</span>}
+            </div>
+          )}
+        </div>
+
         {/* Basic Info */}
         <div className="card form-card">
           <h3 className="form-section-title">Basic Information</h3>
@@ -348,7 +395,7 @@ export const ServiceFormScreen: FC = () => {
             /* ── Combined PEM mode ─────────────────────────────── */
             <div className="form-group">
               <div className="path-label-row">
-                <label htmlFor="cert_path">Certificate File Path *</label>
+                <label htmlFor="cert_path">Certificate File Path</label>
                 <PathStatusIcon status={certPathStatus} />
               </div>
               <input
@@ -370,7 +417,7 @@ export const ServiceFormScreen: FC = () => {
             <>
               <div className="form-group">
                 <div className="path-label-row">
-                  <label htmlFor="cert_path">Fullchain File *</label>
+                  <label htmlFor="cert_path">Fullchain File</label>
                   <PathStatusIcon status={certPathStatus} />
                 </div>
                 <input
@@ -388,7 +435,7 @@ export const ServiceFormScreen: FC = () => {
 
               <div className="form-group">
                 <div className="path-label-row">
-                  <label htmlFor="key_path">Private Key File *</label>
+                  <label htmlFor="key_path">Private Key File</label>
                   <PathStatusIcon status={keyPathStatus} />
                 </div>
                 <input
@@ -406,19 +453,20 @@ export const ServiceFormScreen: FC = () => {
             </>
           )}
 
-          <div className="form-group">
-            <label htmlFor="restart_command">Restart Command</label>
-            <input
-              id="restart_command"
-              type="text"
-              value={form.restart_command}
-              onChange={(e) => set('restart_command', e.target.value)}
-              placeholder="systemctl restart nginx"
-            />
-            <span className="field-hint">
-              Command to execute after certificate installation
-            </span>
-          </div>
+          <span className="field-hint" style={{ display: 'block' }}>
+            Leave the path empty to let CertManager keep the files in its own data folder: enough when a template
+            or your commands copy them where they are needed, for example on another server.
+          </span>
+        </div>
+
+        {/* Post-install commands */}
+        <div className="card form-card">
+          <h3 className="form-section-title">After Installation</h3>
+
+          <PostInstallCommands
+            value={form.restart_command}
+            onChange={(command) => set('restart_command', command)}
+          />
 
           <div className="form-group">
             <label htmlFor="restart_ssh_host">SSH Host <span style={{ fontWeight: 400, color: 'var(--text-muted)' }}>(optional)</span></label>
@@ -430,7 +478,7 @@ export const ServiceFormScreen: FC = () => {
               placeholder="192.168.1.10 or server.example.com"
             />
             <span className="field-hint">
-              If set, the restart command is executed on this remote host via SSH. Leave blank to run locally.
+              If set, certificate and commands are sent to this host via SSH. Slow logins (e.g. LDAP) are fine. Leave blank to run locally.
             </span>
           </div>
 
@@ -457,85 +505,106 @@ export const ServiceFormScreen: FC = () => {
               />
             </div>
           </div>
-          <span className="field-hint" style={{ marginTop: -8, display: 'block' }}>
-            With SSH Host set: connects via SSH (uses sshpass if password is given). Without SSH Host: runs the command locally via <code>sudo -S</code> using the password above.
-          </span>
+          {form.restart_ssh_host.trim() ? (
+            <label className="checkbox-row">
+              <input
+                type="checkbox"
+                checked={form.restart_ssh_sudo}
+                onChange={(e) => set('restart_ssh_sudo', e.target.checked)}
+              />
+              Run as root with <code>sudo</code> on that host, using the same password
+            </label>
+          ) : (
+            <span className="field-hint" style={{ marginTop: -8, display: 'block' }}>
+              Without SSH Host, a password here means running the commands locally via <code>sudo -S</code>.
+            </span>
+          )}
         </div>
 
         {/* Verification */}
-        <div className="card form-card">
-          <h3 className="form-section-title">Domain Verification</h3>
+        {!isSelfSigned && (
+          <div className="card form-card">
+            <h3 className="form-section-title">Domain Verification</h3>
 
-          <div className="form-group">
-            <label>Verification Method *</label>
-            <div className="radio-group">
-              {(['email', 'http'] as VerificationMethod[]).map((method) => (
-                <label key={method} className={`radio-option${form.verification_method === method ? ' selected' : ''}`}>
-                  <input
-                    type="radio"
-                    name="verification_method"
-                    value={method}
-                    checked={form.verification_method === method}
-                    onChange={() => set('verification_method', method)}
-                  />
-                  <div className="radio-content">
-                    {method === 'email' ? (
-                      <>
-                        <strong>Email</strong>
-                        <span>ZeroSSL sends a verification email to webmaster@ at your domain</span>
-                      </>
-                    ) : (
-                      <>
-                        <strong>HTTP File</strong>
-                        <span>Automatically creates a validation file in your webroot</span>
-                      </>
-                    )}
-                  </div>
-                </label>
-              ))}
-            </div>
-          </div>
-
-          {form.verification_method === 'email' && (
             <div className="form-group">
-              <label htmlFor="verification_email">Verification Email *</label>
-              <input
-                id="verification_email"
-                type="email"
-                value={form.verification_email}
-                onChange={(e) => set('verification_email', e.target.value)}
-                placeholder="webmaster@example.com"
-              />
-              <span className="field-hint">
-                Auto-filled as webmaster@&lt;root-domain&gt;. For subdomains (e.g. sub.example.com) the email is always webmaster@example.com.
-                Must be one of: admin@, administrator@, webmaster@, hostmaster@ or postmaster@.
-              </span>
-              {errors.verification_email && <span className="field-error">{errors.verification_email}</span>}
-            </div>
-          )}
-
-          {form.verification_method === 'http' && (
-            <div className="form-group">
-              <div className="path-label-row">
-                <label htmlFor="webroot_path">Webroot Path *</label>
-                <PathStatusIcon status={webrootPathStatus} />
+              <label>Verification Method *</label>
+              <div className="radio-group">
+                {(['email', 'http'] as VerificationMethod[]).map((method) => (
+                  <label key={method} className={`radio-option${form.verification_method === method ? ' selected' : ''}`}>
+                    <input
+                      type="radio"
+                      name="verification_method"
+                      value={method}
+                      checked={form.verification_method === method}
+                      onChange={() => set('verification_method', method)}
+                    />
+                    <div className="radio-content">
+                      {method === 'email' ? (
+                        <>
+                          <strong>Email</strong>
+                          <span>ZeroSSL sends a verification email to webmaster@ at each domain</span>
+                        </>
+                      ) : (
+                        <>
+                          <strong>HTTP File</strong>
+                          <span>Automatically creates a validation file in your webroot</span>
+                        </>
+                      )}
+                    </div>
+                  </label>
+                ))}
               </div>
-              <input
-                id="webroot_path"
-                type="text"
-                value={form.webroot_path}
-                onChange={(e) => set('webroot_path', e.target.value)}
-                onBlur={handleWebrootPathBlur}
-                placeholder="/var/www/html"
-                className={webrootPathStatus.state === 'error' ? 'input-error' : webrootPathStatus.state === 'ok' ? 'input-ok' : ''}
-              />
-              <span className="field-hint">
-                Document root of the web server (the validation file will be created at {'{webroot}'}/.well-known/pki-validation/)
-              </span>
-              {errors.webroot_path && <span className="field-error">{errors.webroot_path}</span>}
             </div>
-          )}
-        </div>
+
+            {form.verification_method === 'email' && (
+              <div className="form-group">
+                <label>Verification Emails</label>
+                {form.domains.length === 0 && (
+                  <span className="field-hint">Add a domain to see its verification address.</span>
+                )}
+                {form.domains.map((domain) => (
+                  <div key={domain} className="verification-email-row">
+                    <label htmlFor={`email-${domain}`} title={domain}>{domain}</label>
+                    <input
+                      id={`email-${domain}`}
+                      type="email"
+                      value={form.verification_emails[domain] ?? ''}
+                      onChange={(e) => set('verification_emails', { ...form.verification_emails, [domain]: e.target.value })}
+                      placeholder={defaultVerificationEmail(domain)}
+                    />
+                  </div>
+                ))}
+                <span className="field-hint">
+                  Each domain is verified from its own mailbox. Leave a field empty to use the address shown.
+                  Allowed mailboxes: admin@, administrator@, webmaster@, hostmaster@ or postmaster@.
+                </span>
+                {errors.verification_emails && <span className="field-error">{errors.verification_emails}</span>}
+              </div>
+            )}
+
+            {form.verification_method === 'http' && (
+              <div className="form-group">
+                <div className="path-label-row">
+                  <label htmlFor="webroot_path">Webroot Path *</label>
+                  <PathStatusIcon status={webrootPathStatus} />
+                </div>
+                <input
+                  id="webroot_path"
+                  type="text"
+                  value={form.webroot_path}
+                  onChange={(e) => set('webroot_path', e.target.value)}
+                  onBlur={handleWebrootPathBlur}
+                  placeholder="/var/www/html"
+                  className={webrootPathStatus.state === 'error' ? 'input-error' : webrootPathStatus.state === 'ok' ? 'input-ok' : ''}
+                />
+                <span className="field-hint">
+                  Document root of the web server (the validation file will be created at {'{webroot}'}/.well-known/pki-validation/)
+                </span>
+                {errors.webroot_path && <span className="field-error">{errors.webroot_path}</span>}
+              </div>
+            )}
+          </div>
+        )}
 
         <div className="form-actions">
           <button

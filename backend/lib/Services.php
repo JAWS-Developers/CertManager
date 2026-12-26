@@ -24,7 +24,7 @@ class Services
 
     private function save(array $data): void
     {
-        file_put_contents($this->filePath, json_encode($data, JSON_PRETTY_PRINT));
+        file_put_contents($this->filePath, json_encode($data, JSON_PRETTY_PRINT | JSON_INVALID_UTF8_SUBSTITUTE));
     }
 
     public function getAll(): array
@@ -52,14 +52,18 @@ class Services
             'name'                => '',
             'description'         => '',
             'domains'             => [],
+            'cert_type'           => 'zerossl', // zerossl | selfsigned
+            'validity_days'       => 365,       // self-signed only
             'split_files'         => false,
             'cert_path'           => '',
             'ca_path'             => '',
             'key_path'            => '',
             'webroot_path'        => '',
-            'restart_command'     => '',
+            'restart_ssh_sudo'    => false, // run the commands as root on the SSH host
+            'restart_command'     => '', // one command or a multi-line shell script
             'verification_method' => 'http',
-            'verification_email'  => '',
+            'verification_email'  => '', // legacy: single address for the whole service
+            'verification_emails' => [], // domain => address, only where it differs from the default
             'cert_id'             => null,
             'cert_status'         => 'none',
             'cert_expiry'         => null,

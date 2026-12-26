@@ -59,7 +59,7 @@ switch ($method) {
                 break;
 
             case 'create':
-                $required = ['name', 'domains', 'cert_path'];
+                $required = ['name', 'domains'];
                 foreach ($required as $field) {
                     if (empty($input[$field])) {
                         http_response_code(400);
@@ -243,7 +243,7 @@ function collectPathErrors(array $input): array
         }
     }
 
-    if ($splitFiles) {
+    if ($splitFiles && $certPath !== '') {
         $keyPath = $input['key_path'] ?? '';
         if ($keyPath !== '') {
             $check = validatePath($keyPath, 'cert');

@@ -7,6 +7,8 @@ export type CertStatus =
   | 'cancelled'
   | 'error';
 
+export type CertType = 'zerossl' | 'selfsigned';
+
 export type VerificationMethod = 'http' | 'email';
 
 export interface Service {
@@ -14,6 +16,9 @@ export interface Service {
   name: string;
   description: string;
   domains: string[];
+  cert_type?: CertType;
+  /** Self-signed certificates only. */
+  validity_days?: number;
   split_files: boolean;
   cert_path: string;
   ca_path: string;
@@ -23,8 +28,12 @@ export interface Service {
   restart_ssh_host: string;
   restart_ssh_user: string;
   restart_ssh_password: string;
+  restart_ssh_sudo?: boolean;
   verification_method: VerificationMethod;
+  /** Legacy single address, superseded by verification_emails. */
   verification_email: string;
+  /** domain → address, only where it differs from the default. */
+  verification_emails?: Record<string, string>;
   cert_id: string | null;
   cert_status: CertStatus;
   cert_expiry: string | null;
@@ -36,6 +45,9 @@ export interface ServiceFormData {
   name: string;
   description: string;
   domains: string[];
+  cert_type: CertType;
+  /** Self-signed certificates only. */
+  validity_days: number;
   split_files: boolean;
   cert_path: string;
   ca_path: string;
@@ -45,8 +57,11 @@ export interface ServiceFormData {
   restart_ssh_host: string;
   restart_ssh_user: string;
   restart_ssh_password: string;
+  /** Run the commands as root on the SSH host. */
+  restart_ssh_sudo: boolean;
   verification_method: VerificationMethod;
   verification_email: string;
+  verification_emails: Record<string, string>;
 }
 
 export interface CertActionResult {
@@ -57,9 +72,14 @@ export interface CertActionResult {
   cert_status?: CertStatus;
   cert_expiry?: string;
   validation_url?: string;
-  restart_output?: string;
-  restart_exit_code?: number;
+  /** The post-install commands still have to be run, see restartService(). */
+  restart_required?: boolean;
 }
+
+export type RestartOutcome =
+  | { state: 'finished'; output: string; exit_code: number }
+  /** The script was cut short, usually by the web server restart it caused. */
+  | { state: 'interrupted' };
 
 export interface Settings {
   zerossl_api_key?: string;

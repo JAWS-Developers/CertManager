@@ -4,7 +4,9 @@ require_once __DIR__ . '/../config.php';
 require_once __DIR__ . '/../lib/Services.php';
 require_once __DIR__ . '/../lib/ZeroSSL.php';
 require_once __DIR__ . '/../lib/CertManager.php';
+require_once __DIR__ . '/../lib/CommandRunner.php';
 require_once __DIR__ . '/../lib/ImapMailbox.php';
+require_once __DIR__ . '/../lib/VerificationEmails.php';
 
 $serviceStore = new Services(SERVICES_FILE);
 $certManager  = new CertManager();
@@ -46,7 +48,7 @@ function handleGet(): void
     $action    = $_GET['action'] ?? 'status';
     $serviceId = $_GET['service_id'] ?? null;
 
-    if ($action === 'status') {
+    if ($action === 'status' || $action === 'restart_status') {
         if (!$serviceId) {
             http_response_code(400);
             echo json_encode(['success' => false, 'error' => 'service_id is required']);
@@ -56,6 +58,15 @@ function handleGet(): void
         if (!$service) {
             http_response_code(404);
             echo json_encode(['success' => false, 'error' => 'Service not found']);
+            return;
+        }
+        if ($action === 'restart_status') {
+            echo json_encode(['success' => true, 'restart' => currentRestart($service)]);
+            return;
+        }
+        if (isSelfSigned($service)) {
+            $serviceStore->update($serviceId, ['cert_status' => selfSignedStatus($service)]);
+            echo json_encode(['success' => true, 'service' => $serviceStore->getById($serviceId)]);
             return;
         }
         if (empty($service['cert_id'])) {
@@ -111,6 +122,9 @@ function handlePost(array $input): void
         case 'install':
             actionInstall($service, $certManager);
             break;
+        case 'restart':
+            actionRestart($service, $certManager, (string) ($input['restart_id'] ?? ''));
+            break;
         case 'renew':
             actionRenew($service, $certManager);
             break;
@@ -138,6 +152,11 @@ function actionRequest(array $service, CertManager $certManager): void
     if (empty($domains)) {
         http_response_code(400);
         echo json_encode(['success' => false, 'error' => 'No domains configured for this service']);
+        return;
+    }
+
+    if (isSelfSigned($service)) {
+        actionGenerateSelfSigned($service, $certManager);
         return;
     }
 
@@ -170,7 +189,11 @@ function actionRequest(array $service, CertManager $certManager): void
             'cert_id'        => $certId,
             'cert_status'    => 'pending_validation',
             'private_key'    => $privateKey,
+            'certificate'    => null,
             'validation'     => $validationDetails,
+            // ZeroSSL matches verification emails to domains by position, so keep
+            // the list as requested even if the service is edited afterwards
+            'cert_domains'   => $domains,
             'cert_expiry'    => null,
         ]);
 
@@ -181,17 +204,9 @@ function actionRequest(array $service, CertManager $certManager): void
             $result = handleHttpValidation($service, $certId, $validationDetails, $certManager, $zerossl);
             echo json_encode($result);
         } else {
-            // EMAIL verification — the ZeroSSL challenges endpoint accepts a flat
-            // validation_email=email parameter (single address for all domains).
-            $email = $service['verification_email'] ?? '';
-
-            if (empty($email)) {
-                http_response_code(400);
-                echo json_encode(['success' => false, 'error' => 'Verification email address is not configured for this service.']);
-                return;
-            }
-
-            $challenge = $zerossl->initiateVerification($certId, 'EMAIL', $email, $domains);
+            // EMAIL verification — one address per domain, each on its own domain
+            $emails    = VerificationEmails::resolve($domains, $service, $validationDetails);
+            $challenge = $zerossl->initiateVerification($certId, 'EMAIL', $emails);
 
             // Check whether ZeroSSL reported an error
             if (!empty($challenge['error'])) {
@@ -210,12 +225,71 @@ function actionRequest(array $service, CertManager $certManager): void
 
             echo json_encode([
                 'success'     => true,
-                'message'     => "Verification email sent to {$email}. Click \"Auto-Verify from Inbox\" once it arrives.",
+                'message'     => "Verification email sent to " . implode(', ', array_unique($emails)) . ". Click \"Auto-Verify from Inbox\" once it arrives.",
                 'cert_id'     => $certId,
                 'cert_status' => 'pending_validation',
                 'challenge'   => $challenge,
             ]);
         }
+    } catch (Throwable $e) {
+        http_response_code(500);
+        echo json_encode(['success' => false, 'error' => $e->getMessage()]);
+    }
+}
+
+/**
+ * Where the certificate of a service is written: the configured path(s) or, when
+ * there is none, two files in the application's own data directory.
+ *
+ * @return array{0: string, 1: string} Certificate and key path; the same path twice
+ *                                     when both go into a single file.
+ */
+function installPaths(array $service): array
+{
+    $certPath = $service['cert_path'] ?? '';
+    if ($certPath === '') {
+        $dir = CERTS_DIR . $service['id'];
+        return ["{$dir}/cert.pem", "{$dir}/key.pem"];
+    }
+    return [$certPath, !empty($service['split_files']) ? ($service['key_path'] ?? '') : $certPath];
+}
+
+function isSelfSigned(array $service): bool
+{
+    return ($service['cert_type'] ?? 'zerossl') === 'selfsigned';
+}
+
+function selfSignedStatus(array $service): string
+{
+    if (empty($service['certificate'])) {
+        return 'none';
+    }
+    $secondsLeft = strtotime($service['cert_expiry']) - time();
+    return $secondsLeft <= 0 ? 'expired' : ($secondsLeft < 30 * 86400 ? 'expiring_soon' : 'issued');
+}
+
+/** Self-signed certificates need no CA and no verification: they are ready at once. */
+function actionGenerateSelfSigned(array $service, CertManager $certManager): void
+{
+    global $serviceStore;
+
+    try {
+        $days = max(1, min(3650, (int) ($service['validity_days'] ?? 365)));
+        $new  = $certManager->generateSelfSigned($service['domains'], $days);
+        $serviceStore->update($service['id'], [
+            'cert_id'     => null,
+            'cert_status' => 'issued',
+            'cert_expiry' => $new['expires'],
+            'certificate' => $new['certificate'],
+            'private_key' => $new['private_key'],
+            'validation'  => null,
+        ]);
+        echo json_encode([
+            'success'     => true,
+            'message'     => "Self-signed certificate created (valid {$days} days). It still has to be installed.",
+            'cert_status' => 'issued',
+            'cert_expiry' => $new['expires'],
+        ]);
     } catch (Throwable $e) {
         http_response_code(500);
         echo json_encode(['success' => false, 'error' => $e->getMessage()]);
@@ -269,9 +343,10 @@ function actionInstall(array $service, CertManager $certManager): void
     $certId     = $service['cert_id'] ?? null;
     $privateKey = $service['private_key'] ?? null;
 
-    if (!$certId) {
+    $selfSigned = isSelfSigned($service);
+    if ($selfSigned ? empty($service['certificate']) : !$certId) {
         http_response_code(400);
-        echo json_encode(['success' => false, 'error' => 'No certificate request found. Request a certificate first.']);
+        echo json_encode(['success' => false, 'error' => 'No certificate found. Request or generate one first.']);
         return;
     }
     if (!$privateKey) {
@@ -281,61 +356,54 @@ function actionInstall(array $service, CertManager $certManager): void
     }
 
     try {
-        $zerossl = getZeroSSL();
+        if ($selfSigned) {
+            $certPem     = $service['certificate'];
+            $caBundlePem = '';
+            $expires     = $service['cert_expiry'];
+            $newStatus   = selfSignedStatus($service);
+        } else {
+            $zerossl = getZeroSSL();
 
-        // 1. Check that cert is issued
-        $cert   = $zerossl->getCertificate($certId);
-        $status = $cert['status'] ?? '';
-        if ($status !== 'issued') {
-            http_response_code(400);
-            echo json_encode([
-                'success' => false,
-                'error'   => "Certificate is not issued yet (status: {$status}). Verify domain ownership first.",
-            ]);
-            return;
-        }
+            // 1. Check that cert is issued
+            $cert   = $zerossl->getCertificate($certId);
+            $status = $cert['status'] ?? '';
+            if ($status !== 'issued') {
+                http_response_code(400);
+                echo json_encode([
+                    'success' => false,
+                    'error'   => "Certificate is not issued yet (status: {$status}). Verify domain ownership first.",
+                ]);
+                return;
+            }
 
-        // 2. Download certificate
-        $download = $zerossl->downloadCertificate($certId);
-        if (empty($download['certificate.crt'])) {
-            http_response_code(500);
-            echo json_encode(['success' => false, 'error' => 'Failed to download certificate', 'raw' => $download]);
-            return;
-        }
+            // 2. Download certificate
+            $download = $zerossl->downloadCertificate($certId);
+            if (empty($download['certificate.crt'])) {
+                http_response_code(500);
+                echo json_encode(['success' => false, 'error' => 'Failed to download certificate', 'raw' => $download]);
+                return;
+            }
 
-        $certPem   = $download['certificate.crt'];
-        $caBundlePem = $download['ca_bundle.crt'] ?? '';
-        $certPath  = $service['cert_path'] ?? '';
-
-        if (empty($certPath)) {
-            http_response_code(400);
-            echo json_encode(['success' => false, 'error' => 'Certificate path is not configured']);
-            return;
+            $certPem     = $download['certificate.crt'];
+            $caBundlePem = $download['ca_bundle.crt'] ?? '';
+            $expires     = $cert['expires'] ?? null;
+            $newStatus   = 'issued';
         }
 
         // 3. Write files to disk
-        if (!empty($service['split_files'])) {
-            $keyPath = $service['key_path'] ?? '';
-            if (empty($keyPath)) {
-                http_response_code(400);
-                echo json_encode(['success' => false, 'error' => 'key_path must be configured when split files mode is enabled']);
-                return;
-            }
-            $certManager->installCertificateSplit($certPem, $caBundlePem, $privateKey, $certPath, $keyPath);
-        } else {
+        [$certPath, $keyPath] = installPaths($service);
+        if ($keyPath === '') {
+            http_response_code(400);
+            echo json_encode(['success' => false, 'error' => 'key_path must be configured when split files mode is enabled']);
+            return;
+        }
+        if ($keyPath === $certPath) {
             $certManager->installCertificate($certPem, $caBundlePem, $privateKey, $certPath);
+        } else {
+            $certManager->installCertificateSplit($certPem, $caBundlePem, $privateKey, $certPath, $keyPath);
         }
 
-        // 4. Execute restart command
-        $restartCommand = $service['restart_command'] ?? '';
-        $cmdResult      = $certManager->executeCommand(
-            $restartCommand,
-            $service['restart_ssh_host']     ?? '',
-            $service['restart_ssh_user']     ?? '',
-            $service['restart_ssh_password'] ?? ''
-        );
-
-        // 5. Clean up HTTP validation file if present
+        // 4. Clean up HTTP validation file if present
         $webrootPath = $service['webroot_path'] ?? '';
         $validation  = $service['validation'] ?? [];
         $filename    = extractValidationFilename($validation, $service['domains'][0] ?? '');
@@ -343,23 +411,91 @@ function actionInstall(array $service, CertManager $certManager): void
             $certManager->removeValidationFile($webrootPath, $filename);
         }
 
-        // 6. Update service record
+        // 5. Update service record
         $serviceStore->update($service['id'], [
-            'cert_status' => 'issued',
-            'cert_expiry' => $cert['expires'] ?? null,
+            'cert_status' => $newStatus,
+            'cert_expiry' => $expires,
         ]);
 
         echo json_encode([
             'success'          => true,
             'message'          => 'Certificate installed successfully',
-            'cert_expiry'      => $cert['expires'] ?? null,
-            'restart_output'   => $cmdResult['output'],
-            'restart_exit_code' => $cmdResult['exit_code'],
+            'cert_expiry'      => $expires,
+            // The client runs the restart as a separate request: when the command
+            // restarts the web server serving this app, that connection is cut.
+            'restart_required' => trim($service['restart_command'] ?? '') !== '',
         ]);
     } catch (Throwable $e) {
         http_response_code(500);
         echo json_encode(['success' => false, 'error' => $e->getMessage()]);
     }
+}
+
+/**
+ * Run the service's restart command.
+ *
+ * The state is saved before and after the command: if the response is lost
+ * because the web server itself was restarted, the client reads the outcome
+ * through GET ?action=restart_status, using $restartId to recognise its run.
+ */
+function actionRestart(array $service, CertManager $certManager, string $restartId): void
+{
+    global $serviceStore;
+
+    // Keep going (and record the outcome) even if the connection drops
+    ignore_user_abort(true);
+
+    $serviceStore->update($service['id'], [
+        'last_restart' => ['id' => $restartId, 'state' => 'running', 'worker' => processTag(getmypid())],
+    ]);
+
+    try {
+        $material = $certManager->readInstalled(...installPaths($service));
+        $material['domain'] = $service['domains'][0] ?? '';
+
+        $result = (new CommandRunner(KNOWN_HOSTS_FILE))->run($service['restart_command'] ?? '', $material, [
+            'host'     => trim($service['restart_ssh_host'] ?? ''),
+            'user'     => trim($service['restart_ssh_user'] ?? ''),
+            'password' => $service['restart_ssh_password'] ?? '',
+            'sudo'     => !empty($service['restart_ssh_sudo']),
+        ]);
+    } catch (Throwable $e) {
+        $result = ['output' => $e->getMessage(), 'exit_code' => 1];
+    }
+
+    $restart = [
+        'id'        => $restartId,
+        'state'     => 'finished',
+        'output'    => $result['output'],
+        'exit_code' => $result['exit_code'],
+    ];
+    $serviceStore->update($service['id'], ['last_restart' => $restart]);
+
+    echo json_encode(['success' => true, 'restart' => $restart], JSON_INVALID_UTF8_SUBSTITUTE);
+}
+
+/** Identifies a process even if its PID is reused later; null where /proc is missing. */
+function processTag(int $pid): ?string
+{
+    $stat = @file_get_contents("/proc/{$pid}/stat");
+    if (!$stat) {
+        return null;
+    }
+    // The fields after the parenthesised name start at number 3; 22 is the start time
+    $fields = explode(' ', substr($stat, strrpos($stat, ')') + 2));
+    return "{$pid}:{$fields[19]}";
+}
+
+/** The last run, marked as interrupted if the process that was handling it is gone. */
+function currentRestart(array $service): ?array
+{
+    $restart = $service['last_restart'] ?? null;
+    $worker  = $restart['worker'] ?? null;
+    if (($restart['state'] ?? '') === 'running' && $worker !== null
+        && processTag((int) $worker) !== $worker) {
+        $restart['state'] = 'interrupted';
+    }
+    return $restart;
 }
 
 function actionRenew(array $service, CertManager $certManager): void
@@ -385,6 +521,7 @@ function actionRenew(array $service, CertManager $certManager): void
         'cert_id'     => null,
         'cert_status' => 'none',
         'private_key' => null,
+        'certificate' => null,
         'validation'  => null,
     ]);
 
@@ -450,21 +587,12 @@ function actionResendVerification(array $service): void
         return;
     }
 
-    $email = $service['verification_email'] ?? '';
-    if (empty($email)) {
-        http_response_code(400);
-        echo json_encode([
-            'success' => false,
-            'error'   => 'Verification email address is not configured for this service.',
-        ]);
-        return;
-    }
-
-    $domains = $service['domains'] ?? [];
+    $domains = $service['cert_domains'] ?? $service['domains'] ?? [];
 
     try {
         $zerossl   = getZeroSSL();
-        $challenge = $zerossl->initiateVerification($certId, 'EMAIL', $email, $domains);
+        $emails    = VerificationEmails::resolve($domains, $service, $service['validation'] ?? []);
+        $challenge = $zerossl->initiateVerification($certId, 'EMAIL', $emails);
 
         if (!empty($challenge['error'])) {
             $errMsg = is_array($challenge['error'])
@@ -480,7 +608,7 @@ function actionResendVerification(array $service): void
 
         echo json_encode([
             'success' => true,
-            'message' => "Verification email resent to {$email}.",
+            'message' => 'Verification email resent to ' . implode(', ', array_unique($emails)) . '.',
         ]);
     } catch (Throwable $e) {
         http_response_code(500);

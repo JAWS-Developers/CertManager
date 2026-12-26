@@ -1,5 +1,7 @@
 import { FC, ReactNode } from 'react';
 import { NavLink } from 'react-router-dom';
+import { useAuth } from '../../contexts/AuthContext';
+import { useNotification } from '../../contexts/NotificationContext';
 import './Layout.css';
 
 interface Props {
@@ -42,6 +44,9 @@ const navItems = [
 ];
 
 export const Layout: FC<Props> = ({ children }) => {
+  const { auth, signOut } = useAuth();
+  const { notify } = useNotification();
+
   return (
     <div className="layout">
       <aside className="sidebar">
@@ -67,6 +72,26 @@ export const Layout: FC<Props> = ({ children }) => {
             </NavLink>
           ))}
         </nav>
+        {auth.user && (
+          <div className="sidebar-user">
+            <span className="sidebar-user-name" title={auth.user.email}>{auth.user.name}</span>
+            <button
+              className="btn-ghost"
+              onClick={() => signOut().catch(() => notify('Sign out failed', 'error'))}
+              title="Sign out"
+              aria-label="Sign out"
+            >
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+                <path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/>
+                <polyline points="16 17 21 12 16 7"/>
+                <line x1="21" y1="12" x2="9" y2="12"/>
+              </svg>
+            </button>
+          </div>
+        )}
+        {!auth.enabled && (
+          <div className="sidebar-footer sidebar-warning">⚠ Login disabled: OIDC is not configured</div>
+        )}
         <div className="sidebar-footer">
           <span className="version-tag">v1.0.0</span>
         </div>

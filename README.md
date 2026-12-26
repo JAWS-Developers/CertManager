@@ -113,15 +113,34 @@ The field takes a single command or a multi-line `sh` script, which stops at the
 
 ### Example: mailcow on the same server
 
-Enable split files, save them in a directory writable by PHP, and set a sudo password so that the script runs as root:
+PHP usually runs as `www-data`, which can neither write to the mailcow directory nor use Docker, and has no password for `sudo`. Let it run one fixed script as root instead.
 
-```sh
-cp "$CERT_FILE" /opt/mailcow-dockerized/data/assets/ssl/cert.pem
-cp "$KEY_FILE" /opt/mailcow-dockerized/data/assets/ssl/key.pem
-docker restart $(docker ps -qaf name=postfix-mailcow) $(docker ps -qaf name=dovecot-mailcow) $(docker ps -qaf name=nginx-mailcow)
-```
+1. Create a directory for the certificates:
 
-Set `SKIP_LETS_ENCRYPT=y` in `mailcow.conf`, or mailcow may replace the certificate. With an SSH host the script runs on that host, but the certificate files stay on the CertManager server.
+   ```bash
+   sudo install -d -o www-data -g www-data -m 700 /var/lib/certmanager/mailcow
+   ```
+
+2. Create `/usr/local/sbin/mailcow-cert`, owned by root and writable only by root (`chmod 755`):
+
+   ```sh
+   #!/bin/sh
+   set -e
+   src=/var/lib/certmanager/mailcow
+   dst=/opt/mailcow-dockerized/data/assets/ssl
+   cp "$src/cert.pem" "$dst/cert.pem"
+   cp "$src/key.pem" "$dst/key.pem"
+   docker restart $(docker ps -qaf name=postfix-mailcow) $(docker ps -qaf name=dovecot-mailcow) $(docker ps -qaf name=nginx-mailcow)
+   ```
+
+3. Allow only that script, with `sudo visudo -f /etc/sudoers.d/certmanager`:
+
+   ```
+   www-data ALL=(root) NOPASSWD: /usr/local/sbin/mailcow-cert
+   ```
+
+4. In the service, enable separate files, use `/var/lib/certmanager/mailcow/cert.pem` and `/var/lib/certmanager/mailcow/key.pem` as paths, set `sudo /usr/local/sbin/mailcow-cert` as post-install command, and leave the SSH and sudo fields empty.
+5. Set `SKIP_LETS_ENCRYPT=y` in `mailcow.conf` and run `docker compose up -d` in the mailcow directory, or mailcow may replace the certificate.
 
 ## Certificate Workflow
 

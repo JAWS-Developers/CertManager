@@ -65,6 +65,63 @@ class CertManager
     }
 
     /**
+     * Create a self-signed certificate for the given host names / IP addresses.
+     *
+     * @param list<string> $names First one is used as CN, all of them as SAN.
+     * @return array{certificate: string, private_key: string, expires: string}
+     */
+    public function generateSelfSigned(array $names, int $days): array
+    {
+        $san = [];
+        foreach ($names as $name) {
+            if (filter_var($name, FILTER_VALIDATE_IP)) {
+                $san[] = "IP:{$name}";
+            } elseif (preg_match('/^(\*\.)?[a-z0-9_]([a-z0-9_.-]*[a-z0-9])?$/iD', $name)) {
+                $san[] = "DNS:{$name}";
+            } else {
+                throw new InvalidArgumentException("Invalid domain or IP address: {$name}");
+            }
+        }
+        if (!$san) {
+            throw new InvalidArgumentException('At least one domain is required');
+        }
+
+        $privateKey = $this->generatePrivateKey();
+        $configPath = tempnam(sys_get_temp_dir(), 'openssl_');
+        file_put_contents($configPath, implode("\n", [
+            '[req]',
+            'distinguished_name = dn',
+            'prompt = no',
+            '[dn]',
+            '[v3_self_signed]',
+            'basicConstraints = critical, CA:FALSE',
+            'keyUsage = critical, digitalSignature, keyEncipherment',
+            'extendedKeyUsage = serverAuth',
+            'subjectKeyIdentifier = hash',
+            'subjectAltName = ' . implode(',', $san),
+            '',
+        ]));
+
+        try {
+            $options = ['config' => $configPath, 'digest_alg' => 'sha256', 'x509_extensions' => 'v3_self_signed'];
+            // The CN field is limited to 64 characters; clients only look at the SAN
+            $csr  = openssl_csr_new(['commonName' => substr($names[0], 0, 64)], $privateKey, $options);
+            $cert = $csr ? openssl_csr_sign($csr, null, $privateKey, $days, $options, random_int(1, PHP_INT_MAX)) : false;
+            if (!$cert || !openssl_x509_export($cert, $pem)) {
+                throw new RuntimeException('Failed to create self-signed certificate: ' . openssl_error_string());
+            }
+        } finally {
+            unlink($configPath);
+        }
+
+        return [
+            'certificate' => $pem,
+            'private_key' => $privateKey,
+            'expires'     => date('Y-m-d H:i:s', openssl_x509_parse($pem)['validTo_time_t']),
+        ];
+    }
+
+    /**
      * Write a single combined PEM certificate file to the given file path.
      *
      * The file contains, in order:
@@ -96,9 +153,7 @@ class CertManager
             }
         }
 
-        $combined = rtrim($certPem) . "\n\n"
-            . rtrim($caBundlePem) . "\n\n"
-            . rtrim($privateKeyPem) . "\n";
+        $combined = implode("\n\n", array_filter(array_map('rtrim', [$certPem, $caBundlePem, $privateKeyPem]))) . "\n";
 
         $this->writeFile($certFilePath, $combined, 0600);
     }
@@ -133,7 +188,7 @@ class CertManager
             }
         }
 
-        $fullchain = rtrim($certPem) . "\n\n" . rtrim($caBundlePem) . "\n";
+        $fullchain = implode("\n\n", array_filter(array_map('rtrim', [$certPem, $caBundlePem]))) . "\n";
         $this->writeFile($certFilePath, $fullchain, 0644);
         $this->writeFile($keyFilePath,  rtrim($privateKeyPem) . "\n", 0600);
     }
@@ -173,7 +228,8 @@ class CertManager
     }
 
     /**
-     * Execute a shell command and return its output and exit code.
+     * Execute a command, or a whole multi-line shell script, and return its
+     * output and exit code. Scripts stop at the first failing command.
      *
      * Execution modes (first match wins):
      *   1. SSH  — $sshHost is set: connects to the remote host and runs the
@@ -189,17 +245,20 @@ class CertManager
      * @param string $sshHost      Remote host (or empty for local execution).
      * @param string $sshUser      SSH / sudo username (defaults to "root" for SSH).
      * @param string $sshPassword  Password for SSH or sudo (leave empty for key-based SSH).
+     * @param array<string, string> $env Variables made available to the script.
      * @return array{output: string, exit_code: int}
      */
     public function executeCommand(
         string $command,
         string $sshHost = '',
         string $sshUser = '',
-        string $sshPassword = ''
+        string $sshPassword = '',
+        array $env = []
     ): array {
         if (empty(trim($command))) {
             return ['output' => '', 'exit_code' => 0];
         }
+        $command = $this->prepareCommand($command, $env);
 
         if (!empty($sshHost)) {
             return $this->executeViaSsh($command, $sshHost, $sshUser, $sshPassword);
@@ -212,13 +271,35 @@ class CertManager
         // ── Local execution as current user ───────────────────────────────
         $out      = [];
         $exitCode = 0;
-        exec(escapeshellcmd($command) . ' 2>&1', $out, $exitCode);
+        exec($command . ' 2>&1', $out, $exitCode);
         return ['output' => implode("\n", $out), 'exit_code' => $exitCode];
     }
 
     // ------------------------------------------------------------------
     // Private SSH / sudo helpers
     // ------------------------------------------------------------------
+
+    /**
+     * Turn anything that needs a shell into a single `sh -c` call, so that a
+     * script behaves the same locally, under sudo and over SSH.
+     *
+     * A plain command is left alone: sudoers rules may allow exactly that command.
+     *
+     * @param array<string, string> $env
+     */
+    private function prepareCommand(string $command, array $env): string
+    {
+        $command = trim(str_replace("\r\n", "\n", $command));
+        if (!preg_match('/[^\w\s.,:=@%+\/-]|\n/', $command)) {
+            return $command;
+        }
+        $exports = '';
+        foreach ($env as $name => $value) {
+            $exports .= "export {$name}=" . escapeshellarg($value) . "\n";
+        }
+        // -e: stop at the first error; -x: show which command is running
+        return 'sh -c ' . escapeshellarg("{$exports}set -ex\n{$command}");
+    }
 
     /**
      * Run a command on a remote host via SSH.
@@ -309,7 +390,7 @@ class CertManager
             return ['output' => "SSH: Agent/key authentication failed for {$user}@{$host}", 'exit_code' => 1];
         }
 
-        $stream = @ssh2_exec($conn, $command . ' 2>&1');
+        $stream = @ssh2_exec($conn, $command . ' 2>&1; echo "exit:$?"');
         if ($stream === false) {
             return ['output' => 'SSH: Failed to execute remote command', 'exit_code' => 1];
         }
@@ -318,7 +399,9 @@ class CertManager
         $output = (string) stream_get_contents($stream);
         fclose($stream);
 
-        return ['output' => rtrim($output), 'exit_code' => 0];
+        // ssh2 does not expose the exit code, so it is printed as the last line
+        $exitCode = preg_match('/exit:(\d+)\s*$/D', $output, $m) ? (int) $m[1] : 1;
+        return ['output' => rtrim(preg_replace('/exit:\d+\s*$/D', '', $output)), 'exit_code' => $exitCode];
     }
 
     /**
@@ -332,7 +415,7 @@ class CertManager
     private function executeViaSudo(string $command, string $user, string $password): array
     {
         $sudoUser = !empty($user) ? ' -u ' . escapeshellarg($user) : '';
-        $fullCmd  = 'sudo -S' . $sudoUser . ' ' . escapeshellcmd($command) . ' 2>&1';
+        $fullCmd  = 'sudo -S' . $sudoUser . ' ' . $command . ' 2>&1';
 
         $descriptors = [
             0 => ['pipe', 'r'],

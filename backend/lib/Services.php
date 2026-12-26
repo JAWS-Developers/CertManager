@@ -52,12 +52,14 @@ class Services
             'name'                => '',
             'description'         => '',
             'domains'             => [],
+            'cert_type'           => 'zerossl', // zerossl | selfsigned
+            'validity_days'       => 365,       // self-signed only
             'split_files'         => false,
             'cert_path'           => '',
             'ca_path'             => '',
             'key_path'            => '',
             'webroot_path'        => '',
-            'restart_command'     => '',
+            'restart_command'     => '', // one command or a multi-line shell script
             'verification_method' => 'http',
             'verification_email'  => '', // legacy: single address for the whole service
             'verification_emails' => [], // domain => address, only where it differs from the default
